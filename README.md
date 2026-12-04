@@ -1,0 +1,138 @@
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg" />
+    <img alt="Agent Eval Harness" src="docs/assets/logo-light.svg" height="64" />
+  </picture>
+
+  <p><strong>面向工具调用型 Agent 的轨迹与结果质量评测框架</strong></p>
+
+  <p>
+    <img src="https://img.shields.io/badge/Python-3.11+-09090B?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
+    <img src="https://img.shields.io/badge/FastAPI-0.115+-09090B?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
+    <img src="https://img.shields.io/badge/SQLAlchemy-2.0_Async-09090B?style=flat-square" alt="SQLAlchemy 2.0 Async" />
+    <img src="https://img.shields.io/badge/React-18-09090B?style=flat-square&logo=react&logoColor=white" alt="React 18" />
+    <img src="https://img.shields.io/badge/TypeScript-5.9-09090B?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 5.9" />
+    <img src="https://img.shields.io/badge/Vite-7-09090B?style=flat-square&logo=vite&logoColor=white" alt="Vite 7" />
+    <img src="https://img.shields.io/badge/PostgreSQL-16_%7C_SQLite-09090B?style=flat-square&logo=postgresql&logoColor=white" alt="PostgreSQL 16 | SQLite" />
+    <img src="https://img.shields.io/badge/Docker-Compose-09090B?style=flat-square&logo=docker&logoColor=white" alt="Docker Compose" />
+  </p>
+</div>
+
+---
+
+用同一份 JSONL 黄金集同时检验 Agent 的**工具调用轨迹**与**最终回答质量**。一次运行产出用例级评分、逐步脱敏 Trace、版本对比与 CI 质量门禁结果；内置工单助手与确定性规则评估器，支持完全离线运行。
+
+## 技术栈
+
+| 层级 | 技术选型 | 用途说明 |
+| --- | --- | --- |
+| **后端服务与契约** | Python 3.11+ · FastAPI · Uvicorn · Pydantic v2 | 异步任务调度、REST API 与严格类型契约（`extra="forbid"`） |
+| **评测与追踪核心** | asyncio · ContextVar · jsonschema (Draft 2020-12) · httpx | 并发运行器、超时熔断、公开轨迹采集与凭据/CoT 脱敏、规则与 LLM 裁判 |
+| **持久化与并发控制** | SQLAlchemy 2.0 Async · aiosqlite · asyncpg · PostgreSQL 16 / SQLite | 事务化结果存储、摘要/详情分离、Worker 租约心跳与异常恢复 |
+| **CI 质量门禁** | pytest 自定义插件 (`plugins/pytest_harness.py`) · GitHub Actions | 数据驱动黄金集用例、整组通过率阈值裁决与 JSON 报告导出 |
+| **前端评测工作台** | React 18 · TypeScript 5.9 · Vite 7 · Tailwind CSS · ECharts 5 · Lucide | 中性浅/深双主题工作台、趋势图、水平维度条、Waterfall 瀑布流轨迹回放与 JSON 高亮 |
+| **容器与部署** | Docker · Docker Compose · Nginx | 一键编排 PostgreSQL + FastAPI + 前端静态资源与 `/api` 反向代理 |
+
+## 工作台亮点
+
+- **中性浅/深双主题**：极简 Zinc 色板与 232px 左侧边栏布局，支持一键切换浅色/炭黑深色模式并持久化。
+- **高效概览与版本对比**：KPI 指标栏、双主题趋势折线图、四维度水平进度条（对比页支持基线/候选双条与百分点 Delta）。
+- **DevTools 级轨迹回放**：左侧瀑布流耗时比例条（支持键盘 `↑`/`↓` 步进与空格播放），右侧 Inspector 与最终输出支持 JSON 语法高亮与一键复制。
+- **灵活新建评测抽屉**：快捷键 `N` 呼出右侧抽屉，支持选择 `demo` / `demo-regression` / `custom` 以及配置并发度、超时、重试和 LLM 裁判。
+
+## 本地启动
+
+需要 Python 3.11+，前端使用 Node.js 22.12+ 与 npm。在仓库根目录用 PowerShell 安装依赖、验证门禁并启动 API：
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[test]"
+.\.venv\Scripts\python.exe -m pytest -q --min-pass-rate=0.85 --eval-report=artifacts/gate.json
+.\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --reload
+```
+
+Linux 和 macOS 可将 `.\.venv\Scripts\python.exe` 换为 `.venv/bin/python`。默认 SQLite 存在 `data/harness.sqlite3`，API 文档位于 `http://127.0.0.1:8000/docs`。在另一个终端启动前端：
+
+```sh
+cd frontend
+npm ci
+npm run dev
+```
+
+本地复验 PostgreSQL 时，将 `HARNESS_TEST_POSTGRES_URL` 指向专用测试库后运行 pytest。若 Windows 受限工作区的 pytest 临时目录返回 `WinError 5`，可在同一 PowerShell 会话执行 `$env:TMPDIR = (New-Item -Force -ItemType Directory artifacts/tmp).FullName` 后重试。
+
+打开 `http://127.0.0.1:5173`，点击侧边栏 **「新建评测」**（或按 `N`），先运行 `demo`，再以不同版本名运行 `demo-regression`。在 **「版本对比」** 选择两次运行，打开候选版本的失败用例：`vpn_ticket` 的两个版本都能创建 `INC-101`，但回归版本跳过了开单前的 `search_kb`，因此结果质量检查通过，工具轨迹检查失败。
+
+## 黄金集与 CI 门禁
+
+`datasets/golden_cases.jsonl` 每行一个用例。`turns` 按顺序驱动同一个会话，`persona` 标注常规用户、模糊追问或受限请求。模拟器只向被测 Agent 传入当前用户消息，`expected` 和 `rubric` 由评估器读取。以下是一条可独立加入自定义数据集的用例：
+
+```json
+{"id":"ask_for_id","title":"Ask for a ticket ID","category":"tool-arguments","persona":"ambiguous","turns":["What is the status of my ticket?"],"expected":{"answer_pattern":"(?i)ticket ID","tools":[]}}
+```
+
+| 配置 | 检查方式 |
+| --- | --- |
+| `expected.output_schema` | 按 JSON Schema Draft 2020-12 校验最终公开输出。 |
+| `expected.answer_pattern` | 对字符串答案或对象的 `answer` 字段匹配正则，其余 JSON 使用排序后的紧凑表示。 |
+| `expected.tools` | 依次匹配工具名、显式提供的完整参数及调用成功状态。空数组要求零次调用，省略该字段会跳过工具准确率检查。 |
+| `expected.max_repeats` | 每一用户轮次中相同工具与参数允许出现的次数，默认 2 次。 |
+| `expected.per_turn` | 用 `turn`（从 1 开始）为某轮单独指定 `tools`、`answer_pattern` 或 `output_schema`。例如第 1 轮追问 ID，第 2 轮收到 ID 后再查询。 |
+| `rubric` | 将维度名映射到判分说明。开启模型裁判后，每个维度均须达到 0.8。 |
+
+```sh
+python -m pytest tests/test_golden.py --eval-agent=demo-regression --min-pass-rate=0.85 --eval-report=artifacts/regression.json
+python -m pytest tests/test_golden.py --eval-dataset=datasets/golden_cases.jsonl --eval-concurrency=4 --eval-timeout=30 --eval-retries=1
+```
+
+每个用例须通过全部适用断言。通过率分母包括失败、运行错误和超时用例。pytest 将未通过的黄金用例逐条标记为 `XFAIL`，插件按整组阈值裁决。第一条命令的预期结果为 `5/6`、退出码 `1`。显式门禁或报告要求执行完整数据集，漏跑用例也会阻断；其他单元测试失败保留其失败退出码。GitHub Actions 运行 SQLite 和 PostgreSQL 集成测试、同一门禁以及前端构建，并上传 JSON 报告。仓库管理员可在分支保护中将 `evaluate` 和 `dashboard` 设为必需检查。
+
+## API 与持久化
+
+| 方法与路径 | 用途 |
+| --- | --- |
+| `POST /api/runs` | 提交配置并返回 HTTP 202 与运行 ID。 |
+| `GET /api/runs?limit=50` | 按时间倒序返回摘要，支持 1–500 条。 |
+| `GET /api/runs/{id}` | 查看运行状态、参数、进度、指标与用例目录。 |
+| `GET /api/runs/{id}/cases/{case_id}` | 读取该用例所有尝试的 Trace、最终输出和扣分理由。 |
+| `GET /api/compare?baseline={id}&candidate={id}` | 比较两次已完成运行，差值为候选减基线。 |
+| `GET /api/health` | 检查数据库连通性。 |
+
+```powershell
+$run = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/api/runs' -ContentType 'application/json' -Body '{"version":"candidate-42","agent":"demo-regression","concurrency":4,"min_pass_rate":0.85}'
+Invoke-RestMethod "http://127.0.0.1:8000/api/runs/$($run.id)"
+```
+
+运行从 `queued` 进入 `running`，完成所有用例后标为 `completed`，`metrics.gate_passed` 保存质量门禁判决。每条用例的进度与 Trace 在同一事务提交，列表只读取摘要。进程中断后，其他工作进程会在租约过期并完成下一次巡检时，将残留任务标为 `failed`，已提交的 Trace 可继续查询。`HARNESS_MAX_ACTIVE_RUNS` 控制每进程同时运行的任务数，默认 4。
+
+每次运行默认最多并发 4 个用例，每次尝试限时 30 秒。Agent 的连接异常、超时或适配器声明的暂时错误可重试，默认最多重试 1 次。连续 3 个用例耗尽尝试并超时后，本批次触发熔断，尚未启动的用例记为超时（尝试次数为 0）。API 的 `timeout_breaker_threshold` 或 pytest 的 `--eval-timeout-trip` 可调整阈值，`0` 表示关闭。
+
+## 指标口径
+
+平均耗时与 P95 以用例为单位，计入重试和评估时间，P95 使用最近秩。工具准确率是声明工具断言的用例中，工具序列与参数全部匹配的比例。两个维度的通过率按用例汇总，各维度须通过其全部适用断言。每次运行记录数据集字节的 SHA-256，便于识别不同版本的样本。
+
+Token 用量累计被测 Agent 在所有尝试中报告的输入与输出，Demo 的估算值在 Trace 标为 `estimated`。同时设置 `HARNESS_INPUT_USD_PER_MILLION` 和 `HARNESS_OUTPUT_USD_PER_MILLION` 后，将按各自单价计算估算美元成本；未设置价格时返回 `null`。裁判服务的账单单独核算。
+
+## 接入业务 Agent 与模型裁判
+
+业务适配器提供无参工厂，每次调用创建一个新会话。会话实现 `async respond(self, message: str)` 并返回可序列化的 JSON 值。同一用例的多轮消息共用会话，重试会创建新会话。`@trace_tool(actor="ticket-desk")` 可包装同步或异步工具；已有 SDK 回调可以调用 `record_tool`、`record_decision` 和 `record_usage`。Trace 展示适配器显式提供的公开决策摘要、工具入出参和参与者。
+
+```powershell
+$env:HARNESS_AGENT_FACTORY = 'backend.app.demo_agent:DemoAgent'
+python -m pytest tests/test_golden.py --eval-agent=custom --eval-version=my-adapter --min-pass-rate=0.85
+```
+
+把示例工厂换成业务模块即可。API 使用相同环境变量，并接受 `{"agent":"custom","version":"my-adapter"}`。业务写操作可用 `backend.app.core.tracer.current_evaluation_id()`、轮次和操作名组成幂等键，交给工具服务去重。只读评测和使用隔离测试数据的写操作适合自动重放。
+
+模型裁判按需开启。设置 `JUDGE_BASE_URL`（含 API 前缀，通常为 `/v1`）、`JUDGE_MODEL`，并按供应商要求设置 `JUDGE_API_KEY`。使用 `--eval-judge=llm` 或在 API 配置中传入 `"judge":"llm"`。裁判向兼容的 `/chat/completions` 接口发送公开证据与评分标准，要求逐维返回分数和简短理由。请求失败、维度缺失或响应无效均会产生未通过的评分。
+
+## 容器与部署
+
+```sh
+docker compose up --build
+```
+
+看板位于 `http://127.0.0.1:8080`。Compose 默认启动 PostgreSQL 16 并使用 `pgdata` 卷。数据库连接可通过 `DATABASE_URL` 配置，例如 `postgresql+asyncpg://user:password@host/dbname`。示例端口绑定回环地址，Compose 凭据用于本机开发；接入团队环境时，通过认证代理限制任务触发和 Trace 读取，并配置数据库凭据、备份及留存期限。
+
+Compose 会将 `HARNESS_AGENT_FACTORY`、`HARNESS_DATASET` 和 `HARNESS_MAX_ACTIVE_RUNS` 传给 API。对于镜像外的业务模块和数据集，可在 Compose 覆盖文件的 `api.volumes` 中将其只读挂载到 `/app`，工厂名和数据集路径按容器内的位置填写。
