@@ -1,0 +1,566 @@
+import asyncio
+import json
+
+import pytest
+
+from backend.app.core.evaluators.rule_eval import RuleEvaluator
+from backend.app.core.runner import Runner
+from backend.app.core.tracer import (
+    public_value,
+    record_decision,
+    record_usage,
+    trace_tool,
+)
+from backend.app.models.trace import GoldenCase, RunOptions
+
+
+def case(case_id, *messages, tools=None):
+    return GoldenCase(
+        id=case_id,
+        title="Adapter case",
+        category="adapter",
+        turns=list(messages),
+        expected={"answer_pattern": ".+", "tools": tools},
+    )
+
+
+def test_workers_overlap_within_limit_and_keep_input_order_and_private_traces():
+    async def scenario():
+        third_started = asyncio.Event()
+        active = peak = 0
+        completed = []
+
+        @trace_tool(actor="worker")
+        async def echo(message):
+            await asyncio.sleep(0)
+            return message
+
+        class Session:
+            async def respond(self, message):
+                nonlocal active, peak
+                active += 1
+                peak = max(active, peak)
+                try:
+                    if message == "first":
+                        await third_started.wait()
+                    elif message == "third":
+                        third_started.set()
+                    return await echo(message)
+                finally:
+                    active -= 1
+
+        async def on_result(result):
+            completed.append(result.case_id)
+
+        runner = Runner(RunOptions(concurrency=2), agent_factory=Session)
+        cases = [case(name, name) for name in ("first", "second", "third")]
+        results = await asyncio.wait_for(
+            runner.run_cases(cases, on_result=on_result), 2
+        )
+        assert peak == 2 and active == 0
+        assert completed[0] == "second"
+        assert [result.case_id for result in results] == ["first", "second", "third"]
+        for result in results:
+            assert result.output == result.case_id and result.status == "passed"
+            (call,) = [step for step in result.steps if step.kind == "tool"]
+            assert call.actor == "worker"
+            assert call.tool.arguments == {"message": result.case_id}
+            assert call.tool.result == result.case_id
+
+    asyncio.run(scenario())
+
+
+def test_retry_preserves_all_usage_and_errors_but_grades_only_fresh_session():
+    sessions = []
+
+    @trace_tool
+    def lookup(message, fail):
+        if fail:
+            raise ConnectionError("upstream diagnostic containing a credential")
+        return message
+
+    class Session:
+        def __init__(self):
+            sessions.append(self)
+            self.first_attempt = len(sessions) == 1
+            self.seen = []
+
+        async def respond(self, message):
+            self.seen.append(message)
+            record_decision("Look up the requested record.", actor="router")
+            record_usage(input_tokens=7, output_tokens=3)
+            if message == "finish":
+                return lookup(message, self.first_attempt)
+            return message
+
+    item = case(
+        "recover",
+        "start",
+        "finish",
+        tools=[
+            {
+                "name": "lookup",
+                "arguments": {"message": "finish", "fail": False},
+            }
+        ],
+    )
+    result = asyncio.run(
+        Runner(RunOptions(retries=1), agent_factory=Session).run_case(item)
+    )
+    assert result.status == "passed" and result.attempts == 2
+    assert [session.seen for session in sessions] == [
+        ["start", "finish"],
+        ["start", "finish"],
+    ]
+    assert result.input_tokens == 28 and result.output_tokens == 12
+    assert {s.token_source for s in result.steps if s.input_tokens} == {"reported"}
+    assert [s.index for s in result.steps] == list(range(len(result.steps)))
+    assert all(
+        a.elapsed_ms <= b.elapsed_ms for a, b in zip(result.steps, result.steps[1:])
+    )
+    assert any(s.kind == "error" and s.attempt == 1 for s in result.steps)
+    failed, recovered = [s for s in result.steps if s.tool]
+    assert failed.tool.error and recovered.tool.result == "finish"
+    assert "upstream diagnostic" not in result.model_dump_json()
+
+
+def test_timeouts_cancel_every_attempt_and_never_pass():
+    async def scenario():
+        ended = []
+
+        class Blocked:
+            async def respond(self, message):
+                try:
+                    record_usage(input_tokens=9, output_tokens=0)
+                    await asyncio.Event().wait()
+                finally:
+                    ended.append(self)
+
+        runner = Runner(RunOptions(retries=1, timeout_s=0.02), agent_factory=Blocked)
+        result = await asyncio.wait_for(runner.run_case(case("timeout", "wait")), 2)
+        assert result.status == "timeout" and result.attempts == len(ended) == 2
+        assert ended[0] is not ended[1]
+        assert result.input_tokens == 18 and result.scores == []
+        assert [s.attempt for s in result.steps if s.kind == "error"] == [1, 2]
+
+    asyncio.run(scenario())
+
+
+def test_timeout_breaker_skips_unstarted_cases_preserves_order_and_resets_next_batch():
+    async def scenario():
+        started = []
+        stored = []
+
+        class Adapter:
+            async def respond(self, message):
+                started.append(message)
+                if message != "ok":
+                    await asyncio.Event().wait()
+                return message
+
+        async def save(result):
+            stored.append((result.case_id, result.attempts))
+
+        runner = Runner(
+            RunOptions(
+                concurrency=1, retries=0, timeout_s=0.015, timeout_breaker_threshold=2
+            ),
+            agent_factory=Adapter,
+        )
+        # The first success breaks the initial timeout streak. The next two timeouts trip the circuit.
+        cases = [
+            case(str(i), msg)
+            for i, msg in enumerate(["t1", "ok", "t2", "t3", "ok", "t4"])
+        ]
+        results = await asyncio.wait_for(runner.run_cases(cases, save), 2)
+        assert started == ["t1", "ok", "t2", "t3"]
+        assert [r.case_id for r in results] == [str(i) for i in range(6)]
+        assert [r.status for r in results] == [
+            "timeout",
+            "passed",
+            "timeout",
+            "timeout",
+            "timeout",
+            "timeout",
+        ]
+        assert stored == [(str(i), count) for i, count in enumerate([1, 1, 1, 1, 0, 0])]
+        assert all(r.duration_ms == 0 and "circuit" in r.error for r in results[4:])
+        (fresh,) = await runner.run_cases([case("next", "ok")])
+        assert fresh.status == "passed" and fresh.attempts == 1 and started[-1] == "ok"
+
+    asyncio.run(scenario())
+
+
+def test_disabled_timeout_breaker_runs_the_entire_batch():
+    class Adapter:
+        async def respond(self, _message):
+            raise TimeoutError
+
+    options = RunOptions(concurrency=1, retries=1, timeout_breaker_threshold=0)
+    results = asyncio.run(
+        Runner(options, agent_factory=Adapter).run_cases(
+            [case(str(i), "wait") for i in range(4)]
+        )
+    )
+    assert [(r.status, r.attempts) for r in results] == [("timeout", 2)] * 4
+
+
+def test_inflight_success_cannot_reopen_a_tripped_batch():
+    async def scenario():
+        in_progress = asyncio.Event()
+        timed_out = asyncio.Event()
+        finished = asyncio.Event()
+
+        class Adapter:
+            async def respond(self, message):
+                if message == "first":
+                    await in_progress.wait()
+                    raise TimeoutError
+                in_progress.set()
+                await timed_out.wait()
+                return message
+
+        async def save(result):
+            if result.case_id == "first":
+                timed_out.set()
+                await finished.wait()
+            elif result.case_id == "second":
+                finished.set()
+
+        runner = Runner(
+            RunOptions(concurrency=2, retries=0, timeout_breaker_threshold=1),
+            agent_factory=Adapter,
+        )
+        items = [case(item, item) for item in ("first", "second", "third")]
+        results = await asyncio.wait_for(runner.run_cases(items, save), 2)
+        assert [(r.status, r.attempts) for r in results] == [
+            ("timeout", 1),
+            ("passed", 1),
+            ("timeout", 0),
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_superseded_timeout_cannot_be_downgraded_to_an_adapter_error():
+    class Adapter:
+        async def respond(self, message):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                raise ValueError("provider translated cancellation") from None
+
+    runner = Runner(RunOptions(timeout_s=0.02, retries=1), agent_factory=Adapter)
+    result = asyncio.run(runner.run_case(case("deadline", "wait")))
+    assert result.status == "timeout" and result.attempts == 2
+
+
+def test_cancel_batch_cleans_up_workers_and_propagates_parent_cancellation():
+    async def scenario():
+        ready = asyncio.Event()
+        opened, closed = [], []
+
+        class Blocked:
+            async def respond(self, message):
+                opened.append(message)
+                try:
+                    if len(opened) == 2:
+                        ready.set()
+                    await asyncio.Event().wait()
+                finally:
+                    closed.append(message)
+
+        runner = Runner(RunOptions(concurrency=2), agent_factory=Blocked)
+        batch = asyncio.create_task(
+            runner.run_cases([case(str(i), str(i)) for i in range(3)])
+        )
+        await asyncio.wait_for(ready.wait(), 2)
+        batch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await batch
+        assert sorted(opened) == sorted(closed) == ["0", "1"]
+
+    asyncio.run(scenario())
+
+
+def test_direct_cancellation_still_propagates_when_an_adapter_consumes_it():
+    async def scenario():
+        started = asyncio.Event()
+        graded = []
+
+        class Adapter:
+            async def respond(self, _message):
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    return "partial answer"
+
+        class Observe:
+            async def evaluate(self, *_):
+                graded.append(True)
+                return []
+
+        runner = Runner(RunOptions(), agent_factory=Adapter, evaluators=[Observe()])
+        task = asyncio.create_task(runner.run_case(case("cancel", "begin")))
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not graded
+
+    asyncio.run(scenario())
+
+
+def test_permanent_agent_error_isolated_and_never_retried():
+    class Session:
+        async def respond(self, message):
+            if message == "bad":
+                raise ValueError("sensitive diagnostic")
+            return message
+
+    runner = Runner(RunOptions(retries=3), agent_factory=Session)
+    error, good = asyncio.run(
+        runner.run_cases([case("bad", "bad"), case("good", "good")])
+    )
+    assert error.status == "error" and error.attempts == 1 and not error.scores
+    assert "ValueError" in error.error and "sensitive diagnostic" not in error.error
+    assert good.status == "passed"
+
+
+@pytest.mark.parametrize("verdict", [[], None, [{"passed": "true"}], ConnectionError()])
+def test_broken_evaluator_fails_closed_even_after_another_evaluator_passes(verdict):
+    class Adapter:
+        async def respond(self, message):
+            return message
+
+    class Broken:
+        async def evaluate(self, case, output, steps):
+            if isinstance(verdict, Exception):
+                raise verdict
+            return verdict
+
+    check = Runner(
+        RunOptions(retries=2),
+        agent_factory=Adapter,
+        evaluators=[RuleEvaluator(), Broken()],
+    )
+    result = asyncio.run(check.run_case(case("grade", "hello")))
+    assert result.status == "error" and result.attempts == 1
+    assert result.output == "hello" and result.error
+
+
+def test_persistence_error_aborts_batch_and_releases_other_worker():
+    async def scenario():
+        entered = asyncio.Event()
+        cleaned_up = asyncio.Event()
+
+        class Adapter:
+            async def respond(self, message):
+                if message == "slow":
+                    entered.set()
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        cleaned_up.set()
+                await entered.wait()
+                return message
+
+        async def save(result):
+            raise OSError("storage unavailable")
+
+        runner = Runner(RunOptions(concurrency=2), agent_factory=Adapter)
+        with pytest.raises(OSError, match="storage unavailable"):
+            await asyncio.wait_for(
+                runner.run_cases([case("ok", "ok"), case("slow", "slow")], save), 2
+            )
+        assert cleaned_up.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_export_only_public_fields_and_detached_tasks_cannot_rewrite_closed_trace():
+    async def scenario():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        background = []
+
+        @trace_tool
+        async def unjoined(api_key):
+            entered.set()
+            await release.wait()
+            return {"private_key": "fixture-key"}
+
+        @trace_tool
+        def lookup(query, authorization):
+            return {
+                "visible": query,
+                "internal_token": "fixture-token",
+                "reasoning_content": "private-thought-marker",
+            }
+
+        class Session:
+            async def respond(self, message):
+                background.append(asyncio.create_task(unjoined("embedded-secret")))
+                await entered.wait()
+                value = lookup("vpn", "header-secret")
+                return {**value, "answer": "<think>hidden-block</think>Ready"}
+
+        checked = await Runner(RunOptions(), agent_factory=Session).run_case(
+            case("public", "password=prompt-secret")
+        )
+        before = checked.model_dump_json()
+        release.set()
+        await asyncio.gather(*background)
+        assert checked.model_dump_json() == before
+        for secret in (
+            "fixture-key",
+            "fixture-token",
+            "private-thought-marker",
+            "embedded-secret",
+            "header-secret",
+            "hidden-block",
+            "prompt-secret",
+        ):
+            assert secret not in before
+        assert checked.output["visible"] == "vpn"
+
+    asyncio.run(scenario())
+
+
+def test_redaction_masks_known_secrets_and_hides_provider_reasoning_blocks():
+    exported = public_value(
+        {
+            "name/provider-key-123": "Saw provider-key-123",
+            "passphrase": "unencrypted-phrase",
+            "items": [
+                {
+                    "type": "reasoning",
+                    "content": [{"type": "reasoning_text", "text": "hidden-analysis"}],
+                },
+                {
+                    "role": "assistant",
+                    "channel": "analysis",
+                    "content": "hidden-channel",
+                },
+                {"type": "output_text", "text": "Public answer"},
+            ],
+        },
+        sensitive_literal="provider-key-123",
+    )
+    payload = json.dumps(exported)
+    assert "Public answer" in payload
+    for secret in (
+        "provider-key-123",
+        "unencrypted-phrase",
+        "hidden-analysis",
+        "hidden-channel",
+    ):
+        assert secret not in payload
+
+
+def test_a_serialized_json_string_follows_the_same_public_fields_contract():
+    serialized = json.dumps(
+        {
+            "answer": "VPN restored",
+            "reasoning_content": "hidden-provider-workpad",
+            "password": "opaque-password",
+        }
+    )
+    result = json.loads(public_value(serialized))
+    assert result == {"answer": "VPN restored", "password": "[redacted]"}
+    assert public_value('{"answer":"OK"}') == '{"answer":"OK"}'
+    duplicate = '{"answer":"sk-private-fixture-key","answer":"OK"}'
+    assert "sk-private-fixture-key" not in public_value(duplicate)
+
+
+def test_turns_follow_each_task_and_keep_text_distinct_from_structured_replies():
+    async def scenario():
+        release = asyncio.Event()
+
+        @trace_tool(actor="specialist")
+        async def report():
+            return {"public": True}
+
+        async def worker_from_first_turn():
+            await release.wait()
+            record_decision("Follow-up from first turn", actor="specialist")
+            await report()
+            record_usage(input_tokens=3, output_tokens=1, actor="specialist")
+
+        class Session:
+            async def respond(self, message):
+                if message == "one":
+                    self.job = asyncio.create_task(worker_from_first_turn())
+                    return '{"answer":"literal text"}'
+                release.set()
+                await self.job
+                record_decision("Finish second turn", actor="agent")
+                return {"answer": "structured reply"}
+
+        runner = Runner(RunOptions(), agent_factory=Session)
+        result = await runner.run_case(case("turns", "one", "two"))
+        assert result.status == "passed"
+        assert [s.turn for s in result.steps if s.kind == "prompt"] == [1, 2]
+        first, second = [s for s in result.steps if s.kind == "response"]
+        assert (first.turn, first.content_format, first.content) == (
+            1,
+            "text",
+            '{"answer":"literal text"}',
+        )
+        assert (second.turn, second.content_format, json.loads(second.content)) == (
+            2,
+            "json",
+            result.output,
+        )
+        assert all(s.turn == 1 for s in result.steps if s.actor == "specialist")
+        assert any(
+            s.turn == 2 and s.content == "Finish second turn" for s in result.steps
+        )
+        assert result.input_tokens == 3 and result.output_tokens == 1
+
+    asyncio.run(scenario())
+
+
+def test_redacted_response_remains_valid_replayable_json():
+    class Adapter:
+        async def respond(self, _message):
+            return {"answer": "Ready", "password": "secret-value"}
+
+    result = asyncio.run(
+        Runner(RunOptions(), agent_factory=Adapter).run_case(case("json", "go"))
+    )
+    (response,) = [step for step in result.steps if step.kind == "response"]
+    assert json.loads(response.content) == result.output
+
+
+def test_idempotency_id_is_opaque_unique_per_evaluation_and_stable_on_retry():
+    from uuid import UUID
+
+    from backend.app.core.tracer import current_evaluation_id
+
+    async def scenario():
+        seen = []
+        transactions = {}
+
+        class Create:
+            async def respond(self, _message):
+                identity = current_evaluation_id()
+                seen.append(identity)
+                if identity not in transactions:
+                    transactions[identity] = "created"
+                    raise ConnectionError("response lost after creation")
+                return transactions[identity]
+
+        runner = Runner(RunOptions(retries=1), agent_factory=Create)
+        item = case("private-case-identifier", "create")
+        assert current_evaluation_id() is None
+        results = await runner.run_cases([item, item])
+        assert all(r.status == "passed" and r.attempts == 2 for r in results)
+        assert len(seen) == 4 and len(transactions) == 2
+        assert all(
+            seen.count(key) == 2 and UUID(key).version == 4 for key in transactions
+        )
+        assert current_evaluation_id() is None
+
+    asyncio.run(scenario())
