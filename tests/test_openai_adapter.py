@@ -671,3 +671,82 @@ def test_openai_tool_keyerror_and_non_dict_args_recovery():
         "instructions": "Open Self Service > Reset VPN to reset your VPN connection.",
     }
 
+
+def test_openai_tool_arguments_with_private_block_marker_do_not_crash():
+    calls = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(req.content))
+        if len(calls) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "b1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "search_kb",
+                                            "arguments": '{"type":"analysis","topic":"vpn"}',
+                                        },
+                                    },
+                                    {
+                                        "id": "b2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "unknown_tool",
+                                            "arguments": '{"channel":"analysis"}',
+                                        },
+                                    },
+                                ],
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "Recovered after redacted tool args.",
+                        },
+                    }
+                ]
+            },
+        )
+
+    cfg = OpenAIChatTargetConfig(
+        base_url="http://127.0.0.1:11434/v1",
+        model="qwen2.5",
+        toolset="support_demo",
+    )
+    factory = build_openai_factory(cfg, transport=httpx.MockTransport(handler))
+    case = GoldenCase(
+        id="private_block_tool_args",
+        title="Private block tool args",
+        category="tool",
+        turns=["help"],
+        expected=Expectations(answer_pattern="Recovered"),
+    )
+    result = asyncio.run(
+        Runner(RunOptions(agent="qwen", retries=0), agent_factory=factory).run_case(case)
+    )
+    assert result.status == "passed"
+    tool_steps = [s for s in result.steps if s.kind == "tool"]
+    assert len(tool_steps) == 2
+    assert tool_steps[0].tool is not None and tool_steps[0].tool.arguments == {}
+    assert tool_steps[0].tool.error is not None
+    assert tool_steps[1].tool is not None and tool_steps[1].tool.arguments == {}
+    assert tool_steps[1].tool.error is not None
+
+

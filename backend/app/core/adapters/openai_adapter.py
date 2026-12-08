@@ -538,9 +538,11 @@ class OpenAIChatSession:
                 error_msg = _sanitize_text(parse_error, self._api_key)
             else:
                 assert parsed_args is not None
-                safe_args = cast(
-                    dict[str, JsonValue],
-                    _sanitize_json(_to_json_safe(parsed_args), self._api_key),
+                sanitized_args = _sanitize_json(
+                    _to_json_safe(parsed_args), self._api_key
+                )
+                safe_args = (
+                    sanitized_args if isinstance(sanitized_args, dict) else {}
                 )
                 spec = self._tools_by_name.get(name)
                 if spec is None:
