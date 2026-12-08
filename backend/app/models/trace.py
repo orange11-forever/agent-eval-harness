@@ -18,7 +18,26 @@ Nonnegative = Annotated[float, Field(ge=0)]
 CaseStatus = Literal["passed", "failed", "error", "timeout"]
 RunStatus = Literal["queued", "running", "completed", "failed"]
 TARGET_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+DATASET_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+_DATASET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 TargetKind = Literal["builtin", "python", "http", "openai_chat"]
+Persona = Literal["normal", "ambiguous", "boundary"]
+
+
+def _normalize_string_list(values: list[str], *, max_length: int | None = None) -> list[str]:
+    """Strip whitespace, reject blank or overlong strings, and deduplicate preserving order."""
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in values:
+        cleaned = item.strip()
+        if not cleaned:
+            raise ValueError("list items must not be blank")
+        if max_length is not None and len(cleaned) > max_length:
+            raise ValueError(f"item exceeds {max_length} characters")
+        if cleaned not in seen:
+            seen.add(cleaned)
+            normalized.append(cleaned)
+    return normalized
 
 
 class ExpectedTool(Contract):
@@ -89,10 +108,16 @@ class GoldenCase(Contract):
     id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
     title: str = Field(min_length=1)
     category: str = Field(min_length=1)
-    persona: Literal["normal", "ambiguous", "boundary"] = "normal"
+    persona: Persona = "normal"
+    tags: list[str] = Field(default_factory=list)
     turns: list[Annotated[str, Field(min_length=1)]] = Field(min_length=1)
     expected: Expectations
     rubric: dict[str, str] = Field(default_factory=default_rubric, min_length=1)
+
+    @field_validator("tags")
+    @classmethod
+    def clean_tags(cls, value: list[str]) -> list[str]:
+        return _normalize_string_list(value, max_length=64)
 
     @model_validator(mode="after")
     def valid_turn_numbers(self) -> Self:
@@ -105,12 +130,37 @@ class GoldenCase(Contract):
 class RunOptions(Contract):
     version: str = Field(default="demo-v1", min_length=1, max_length=100)
     agent: str = Field(default="demo", pattern=TARGET_ID_PATTERN)
+    dataset: str | None = Field(default=None, pattern=DATASET_ID_PATTERN)
+    categories: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    personas: list[Persona] = Field(default_factory=list)
+    case_ids: list[str] = Field(default_factory=list)
     concurrency: int = Field(default=4, ge=1, le=64)
     timeout_s: float = Field(default=30, gt=0, le=600)
     timeout_breaker_threshold: int = Field(default=3, ge=0, le=10000)
     retries: int = Field(default=1, ge=0, le=5)
     min_pass_rate: Rate = 0.85
     judge: Literal["off", "llm"] = "off"
+
+    @field_validator("dataset")
+    @classmethod
+    def valid_dataset(cls, value: str | None) -> str | None:
+        if value is not None and not _DATASET_ID_RE.match(value):
+            raise ValueError("invalid dataset identifier")
+        return value
+
+    @field_validator("categories", "tags", "case_ids")
+    @classmethod
+    def clean_filter_values(cls, value: list[str]) -> list[str]:
+        return _normalize_string_list(value)
+
+    @field_validator("personas")
+    @classmethod
+    def dedupe_personas(cls, value: list[Persona]) -> list[Persona]:
+        return list(dict.fromkeys(value))
+
+    def has_subset_filters(self) -> bool:
+        return bool(self.categories or self.tags or self.personas or self.case_ids)
 
 
 class TargetSummary(Contract):
@@ -191,6 +241,8 @@ class RunSummary(Contract):
     id: str
     version: str
     agent: str
+    dataset: str | None = None
+    is_subset: bool = False
     status: RunStatus
     created_at: datetime
     completed_at: datetime | None = None
@@ -211,3 +263,36 @@ class Comparison(Contract):
     baseline: RunSummary
     candidate: RunSummary
     delta: dict[str, float | None]
+
+
+class DatasetCasePreview(Contract):
+    id: str
+    title: str
+    category: str
+    persona: Persona
+    tags: list[str] = Field(default_factory=list)
+    turns: list[str]
+    expected_tools: list[str] = Field(default_factory=list)
+    has_output_schema: bool = False
+    has_answer_pattern: bool = False
+    per_turn_count: int = 0
+    rubric_keys: list[str] = Field(default_factory=list)
+    reference: str = ""
+
+
+class DatasetSummary(Contract):
+    id: str
+    title: str
+    description: str = ""
+    is_default: bool = False
+    valid: bool = True
+    error: str | None = None
+    case_count: int = 0
+    categories: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    personas: list[Persona] = Field(default_factory=list)
+    sha256: str | None = None
+
+
+class DatasetDetail(DatasetSummary):
+    cases: list[DatasetCasePreview] = Field(default_factory=list)

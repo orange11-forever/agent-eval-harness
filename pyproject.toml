@@ -25,7 +25,11 @@ build-backend = "setuptools.build_meta"
 include = ["backend*", "plugins*"]
 
 [tool.setuptools.data-files]
-"share/agent-eval-harness" = ["datasets/golden_cases.jsonl"]
+"share/agent-eval-harness" = [
+    "datasets/golden_cases.jsonl",
+    "datasets/smoke_cases.jsonl",
+    "datasets/datasets.json",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

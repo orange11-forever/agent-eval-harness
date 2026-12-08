@@ -155,6 +155,8 @@ export function ComparePage({ runs, query, start }: { runs: RunSummary[]; query:
               />
               <div className="pair-meta">
                 <span>{dateTime(baseline.created_at)}</span>
+                {baseline.dataset && <span className="tag">{baseline.dataset}</span>}
+                {baseline.is_subset && <span className="badge active">子集</span>}
                 <GateBadge passed={baseline.metrics.gate_passed} />
               </div>
             </div>
@@ -178,15 +180,17 @@ export function ComparePage({ runs, query, start }: { runs: RunSummary[]; query:
               />
               <div className="pair-meta">
                 <span>{dateTime(candidate.created_at)}</span>
+                {candidate.dataset && <span className="tag">{candidate.dataset}</span>}
+                {candidate.is_subset && <span className="badge active">子集</span>}
                 <GateBadge passed={candidate.metrics.gate_passed} />
               </div>
             </div>
           </section>
 
           {baseline.dataset_sha256 !== candidate.dataset_sha256 && (
-            <div className="notice">
+            <div className="notice" role="status">
               <GitCompareArrows size={16} />
-              <span>两次运行使用了不同的评测集（SHA-256 不一致），任务组成会影响指标差异。</span>
+              <span>两次运行的数据集或子集范围不同（SHA-256 不一致），指标对比仅供参考。</span>
             </div>
           )}
         </>
