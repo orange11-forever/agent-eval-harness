@@ -9,13 +9,21 @@ from uuid import uuid4
 from fastapi import FastAPI, HTTPException, Query
 
 from backend.app.core.adapters import TargetConfigError, TargetNotFoundError, load_registry
-from backend.app.core.dataset import DEFAULT_DATASET, read_dataset
+from backend.app.core.dataset_catalog import (
+    DatasetCatalog,
+    DatasetConfigError,
+    DatasetNotFoundError,
+    DatasetValidationError,
+    load_dataset_catalog,
+)
 from backend.app.core.metrics import summarize, token_prices
-from backend.app.core.runner import Runner
+from backend.app.core.runner import AgentFactory, Runner
 from backend.app.db.database import LEASE_SECONDS, Database
 from backend.app.models.trace import (
     CaseResult,
     Comparison,
+    DatasetDetail,
+    DatasetSummary,
     GoldenCase,
     Run,
     RunOptions,
@@ -27,15 +35,27 @@ logger = logging.getLogger(__name__)
 
 
 class Jobs:
-    def __init__(self, db: Database, dataset: Path, limit: int, targets_path: Path | str | None = None):
+    def __init__(
+        self,
+        db: Database,
+        dataset: Path | None,
+        limit: int,
+        targets_path: Path | str | None = None,
+        datasets_dir: Path | str | None = None,
+    ):
         self.db = db
         self.dataset = dataset
         self.limit = limit
         self.targets_path = targets_path
+        self.datasets_dir = datasets_dir
         self.owner = str(uuid4())
         self.tasks: dict[str, asyncio.Task] = {}
         self.admission = asyncio.Lock()
         self.prices = token_prices()
+
+    def load_catalog(self) -> DatasetCatalog:
+        """Load the active dataset catalog fresh from disk for hot-reload."""
+        return load_dataset_catalog(datasets_dir=self.datasets_dir, default_path=self.dataset)
 
     async def submit(self, options: RunOptions) -> RunSummary:
         async with self.admission:
@@ -50,12 +70,22 @@ class Jobs:
             except (TargetNotFoundError, ValueError) as exc:
                 raise HTTPException(422, str(exc)) from exc
             try:
-                cases, digest = await asyncio.to_thread(read_dataset, self.dataset)
-            except (OSError, ValueError) as exc:
-                logger.exception("Cannot read evaluation dataset")
-                raise HTTPException(503, "The configured dataset could not be loaded.") from exc
-            run = await self.db.create(self.owner, options, len(cases), digest)
-            task = asyncio.create_task(self.execute(run.id, options, cases, factory), name=f"run-{run.id}")
+                resolved_id, cases, digest = await asyncio.to_thread(
+                    lambda: self.load_catalog().load_cases(
+                        options.dataset,
+                        categories=options.categories,
+                        tags=options.tags,
+                        personas=options.personas,
+                        case_ids=options.case_ids,
+                    )
+                )
+            except DatasetConfigError as exc:
+                raise HTTPException(503, str(exc)) from exc
+            except (DatasetNotFoundError, DatasetValidationError, ValueError) as exc:
+                raise HTTPException(422, str(exc)) from exc
+            resolved_options = options.model_copy(update={"dataset": resolved_id})
+            run = await self.db.create(self.owner, resolved_options, len(cases), digest)
+            task = asyncio.create_task(self.execute(run.id, resolved_options, cases, factory), name=f"run-{run.id}")
             self.tasks[run.id] = task
             task.add_done_callback(lambda finished: self.retire(run.id, finished))
             return run
@@ -65,7 +95,7 @@ class Jobs:
         if not task.cancelled() and (error := task.exception()) is not None:
             logger.error("Worker lost run %s", run_id, exc_info=error)
 
-    async def execute(self, run_id: str, options: RunOptions, cases: list[GoldenCase], factory) -> None:
+    async def execute(self, run_id: str, options: RunOptions, cases: list[GoldenCase], factory: AgentFactory) -> None:
         try:
             await self.db.start(run_id, self.owner)
             order = {case.id: index for index, case in enumerate(cases)}
@@ -104,6 +134,7 @@ def create_app(
     *,
     database_url: str | None = None,
     dataset_path: Path | str | None = None,
+    datasets_dir: Path | str | None = None,
     targets_path: Path | str | None = None,
 ) -> FastAPI:
     @asynccontextmanager
@@ -113,11 +144,17 @@ def create_app(
             limit = int(os.getenv("HARNESS_MAX_ACTIVE_RUNS", "4"))
             if not 1 <= limit <= 64:
                 raise ValueError("HARNESS_MAX_ACTIVE_RUNS must be between 1 and 64")
+            explicit_dataset = (
+                Path(dataset_path)
+                if dataset_path is not None and str(dataset_path).strip()
+                else None
+            )
             jobs = Jobs(
                 db,
-                Path(dataset_path or os.getenv("HARNESS_DATASET") or DEFAULT_DATASET),
+                explicit_dataset,
                 limit,
                 targets_path=targets_path,
+                datasets_dir=datasets_dir,
             )
             await db.initialize()
             await db.maintain_leases(jobs.owner)
@@ -148,6 +185,26 @@ def create_app(
             )
         except TargetConfigError as exc:
             raise HTTPException(503, str(exc)) from exc
+
+    @app.get("/api/datasets", response_model=list[DatasetSummary])
+    async def list_datasets() -> list[DatasetSummary]:
+        try:
+            return await asyncio.to_thread(lambda: app.state.jobs.load_catalog().list_summaries())
+        except DatasetConfigError as exc:
+            raise HTTPException(503, str(exc)) from exc
+
+    @app.get("/api/datasets/{dataset_id}", response_model=DatasetDetail)
+    async def get_dataset(dataset_id: str) -> DatasetDetail:
+        try:
+            return await asyncio.to_thread(
+                lambda: app.state.jobs.load_catalog().get_detail(dataset_id)
+            )
+        except DatasetConfigError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        except DatasetNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except DatasetValidationError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     @app.post("/api/runs", status_code=202, response_model=RunSummary)
     async def start_run(options: RunOptions) -> RunSummary:
