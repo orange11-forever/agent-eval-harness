@@ -358,12 +358,21 @@ def _clean_path_arg(value: str | Path | None) -> str:
 def load_dataset_catalog(
     *,
     datasets_dir: str | Path | None = None,
+    explicit_file: str | Path | None = None,
     default_path: str | Path | None = None,
 ) -> DatasetCatalog:
     """Load the active dataset catalog using directory, single-file, or default precedence."""
-    dir_spec = _clean_path_arg(datasets_dir) or os.getenv("HARNESS_DATASETS_DIR", "").strip()
-    if dir_spec:
-        return _load_directory_catalog(Path(dir_spec))
+    explicit_dir = _clean_path_arg(datasets_dir)
+    if explicit_dir:
+        return _load_directory_catalog(Path(explicit_dir))
+
+    explicit_file_spec = _clean_path_arg(explicit_file)
+    if explicit_file_spec:
+        return _load_single_file_catalog(Path(explicit_file_spec))
+
+    env_dir = os.getenv("HARNESS_DATASETS_DIR", "").strip()
+    if env_dir:
+        return _load_directory_catalog(Path(env_dir))
 
     file_spec = _clean_path_arg(default_path) or os.getenv("HARNESS_DATASET", "").strip()
     if file_spec:

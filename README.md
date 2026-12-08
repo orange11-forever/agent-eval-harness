@@ -86,11 +86,11 @@ npm run dev
 
 ```sh
 python -m pytest tests/test_golden.py --eval-agent=demo-regression --min-pass-rate=0.85 --eval-report=artifacts/regression.json
-python -m pytest tests/test_golden.py --eval-datasets-dir=datasets --eval-dataset=smoke --eval-concurrency=4 --eval-timeout=30 --eval-retries=1
-python -m pytest tests/test_golden.py --eval-dataset=datasets/golden_cases.jsonl --eval-category=tool-arguments --eval-tag=smoke --eval-persona=ambiguous --eval-case-id=ask_for_id
+python -m pytest tests/test_golden.py --eval-datasets-dir=datasets --eval-dataset=smoke_cases --eval-concurrency=4 --eval-timeout=30 --eval-retries=1 --min-pass-rate=1.0
+python -m pytest tests/test_golden.py --eval-dataset=datasets/smoke_cases.jsonl --eval-category=knowledge-base --eval-tag=smoke --eval-persona=normal --eval-case-id=smoke_vpn_reset
 ```
 
-可通过 `--eval-datasets-dir` 指定数据集目录、`--eval-dataset=<id|path>` 选择清单 ID 或直接指定 JSONL 路径，并结合 `--eval-category`、`--eval-tag`、`--eval-persona`、`--eval-case-id`（均支持重复传入）执行子集验证。
+可通过 `--eval-datasets-dir` 指定数据集目录、`--eval-dataset=<id|path>` 选择清单 ID 或直接指定 JSONL 路径，并结合 `--eval-category`、`--eval-tag`、`--eval-persona`、`--eval-case-id`（均支持重复传入或逗号分隔多值）执行子集验证。
 
 每个用例须通过全部适用断言。通过率分母包括失败、运行错误和超时用例。pytest 将未通过的黄金用例逐条标记为 `XFAIL`，插件按整组阈值裁决。第一条命令的预期结果为 `5/6`、退出码 `1`。显式门禁或报告要求执行完整数据集（或当前筛选子集），漏跑用例也会阻断；其他单元测试失败保留其失败退出码。GitHub Actions 运行 SQLite 和 PostgreSQL 集成测试、同一门禁以及前端构建，并上传 JSON 报告。仓库管理员可在分支保护中将 `evaluate` 和 `dashboard` 设为必需检查。
 

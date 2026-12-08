@@ -215,6 +215,12 @@ def test_single_file_compatibility_mode_and_precedence(tmp_path, monkeypatch):
     override_catalog = load_dataset_catalog(datasets_dir=dir_two)
     assert [s.id for s in override_catalog.list_summaries()] == ["other"]
 
+    # Explicit single-file override beats HARNESS_DATASETS_DIR, while explicit datasets_dir beats explicit_file
+    explicit_file_catalog = load_dataset_catalog(explicit_file=target)
+    assert [s.id for s in explicit_file_catalog.list_summaries()] == ["target"]
+    both_catalog = load_dataset_catalog(datasets_dir=dir_two, explicit_file=target)
+    assert [s.id for s in both_catalog.list_summaries()] == ["other"]
+
     monkeypatch.delenv("HARNESS_DATASETS_DIR", raising=False)
     monkeypatch.delenv("HARNESS_DATASET", raising=False)
 

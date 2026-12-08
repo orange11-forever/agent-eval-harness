@@ -55,7 +55,7 @@ class Jobs:
 
     def load_catalog(self) -> DatasetCatalog:
         """Load the active dataset catalog fresh from disk for hot-reload."""
-        return load_dataset_catalog(datasets_dir=self.datasets_dir, default_path=self.dataset)
+        return load_dataset_catalog(datasets_dir=self.datasets_dir, explicit_file=self.dataset)
 
     async def submit(self, options: RunOptions) -> RunSummary:
         async with self.admission:

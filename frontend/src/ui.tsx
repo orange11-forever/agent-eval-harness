@@ -347,13 +347,14 @@ export function NewRunDrawer({ onClose, onCreated, initialPreset }: {
   const totalCount = detail?.cases.length ?? selectedDataset?.case_count ?? 0;
   const matchedCount = detail ? matchedCases.length : totalCount;
 
+  const datasetsLoading = !datasetsResource.data && !datasetsResource.error;
   const datasetsError = Boolean(datasetsResource.error);
   const datasetMissing = Boolean(datasetsResource.data && !selectedDataset);
   const datasetInvalid = Boolean(datasetsResource.data && selectedDataset && !selectedDataset.valid);
   const subsetEmpty = Boolean(detail && matchedCount === 0);
   const submitDisabled =
     busy || targetsError || selectedUnconfigured ||
-    datasetsError || datasetMissing || datasetInvalid || subsetEmpty;
+    datasetsLoading || datasetsError || datasetMissing || datasetInvalid || subsetEmpty;
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -398,6 +399,10 @@ export function NewRunDrawer({ onClose, onCreated, initialPreset }: {
       setError(selectedTarget?.status_hint || "当前所选目标尚未完成配置，无法启动评测。");
       return;
     }
+    if (datasetsLoading) {
+      setError("数据集列表仍在加载，请稍候再试。");
+      return;
+    }
     if (datasetsError) {
       setError("请先重试加载数据集列表。");
       return;
@@ -427,7 +432,7 @@ export function NewRunDrawer({ onClose, onCreated, initialPreset }: {
         concurrency: Number(concurrency) || 4,
         timeout_s: Number(timeoutS) || 30,
         retries: Math.max(0, Number(retries) || 0),
-        ...(selectedDataset ? { dataset: selectedDataset.id } : {}),
+        ...(selectedDataset ? { dataset: selectedDataset.id } : activeDatasetId ? { dataset: activeDatasetId } : {}),
         ...(categories.length > 0 ? { categories } : {}),
         ...(tags.length > 0 ? { tags } : {}),
         ...(personas.length > 0 ? { personas } : {}),
@@ -447,15 +452,17 @@ export function NewRunDrawer({ onClose, onCreated, initialPreset }: {
     }
   }
 
-  const subsetSummary = detail
-    ? (hasSubsetFilters
-      ? `子集筛选（将运行 ${integer(matchedCount)} / ${integer(totalCount)} 条用例）`
-      : `子集筛选（将运行全部 ${integer(totalCount)} 条用例）`)
-    : selectedDataset && !selectedDataset.valid
-      ? "子集筛选（数据集校验失败）"
-      : detailResource.loading && selectedDataset?.valid
-        ? "子集筛选（正在读取用例…）"
-        : "子集筛选";
+  const subsetSummary = detailResource.error
+    ? "子集筛选（用例详情加载失败）"
+    : detail
+      ? (hasSubsetFilters
+        ? `子集筛选（将运行 ${integer(matchedCount)} / ${integer(totalCount)} 条用例）`
+        : `子集筛选（将运行全部 ${integer(totalCount)} 条用例）`)
+      : selectedDataset && !selectedDataset.valid
+        ? "子集筛选（数据集校验失败）"
+        : detailResource.loading && selectedDataset?.valid
+          ? "子集筛选（正在读取用例…）"
+          : "子集筛选";
 
   return (
     <div

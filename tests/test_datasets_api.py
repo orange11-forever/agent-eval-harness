@@ -324,3 +324,51 @@ def test_datasets_config_errors_and_single_file_compat(tmp_path, monkeypatch):
         file_listed = client.get("/api/datasets")
         assert file_listed.status_code == 200, file_listed.text
         assert [item["id"] for item in file_listed.json()] == ["single"]
+
+
+def test_create_app_explicit_dataset_path_beats_env_and_respects_datasets_dir(tmp_path, monkeypatch):
+    url = f"sqlite+aiosqlite:///{(tmp_path / 'precedence.db').as_posix()}"
+
+    other_dir = tmp_path / "env_datasets"
+    other_dir.mkdir()
+    (other_dir / "other_suite.jsonl").write_text(
+        "\n".join([_vpn_case("o1"), _ticket_case("o2")]) + "\n",
+        encoding="utf-8",
+    )
+
+    single_file = tmp_path / "single.jsonl"
+    single_file.write_text(_vpn_case("s1", tags=["solo"]) + "\n", encoding="utf-8")
+
+    another_file = tmp_path / "another.jsonl"
+    another_file.write_text(_ticket_case("a1") + "\n", encoding="utf-8")
+
+    monkeypatch.setenv("HARNESS_DATASETS_DIR", str(other_dir))
+    monkeypatch.setenv("HARNESS_DATASET", str(another_file))
+
+    # Explicit dataset_path overrides ambient HARNESS_DATASETS_DIR and HARNESS_DATASET.
+    with TestClient(create_app(database_url=url, dataset_path=single_file)) as client:
+        listed = client.get("/api/datasets")
+        assert listed.status_code == 200, listed.text
+        assert [item["id"] for item in listed.json()] == ["single"]
+        assert client.get("/api/datasets/single").status_code == 200
+        assert client.get("/api/datasets/other_suite").status_code == 404
+
+        created = client.post("/api/runs", json={"agent": "demo", "version": "explicit-file-v1"})
+        assert created.status_code == 202, created.text
+        completed = _wait_for_run(client, created.json()["id"])
+        assert completed["status"] == "completed", completed
+        assert completed["dataset"] == "single"
+        assert completed["total_cases"] == 1
+
+    # Missing explicit dataset_path still surfaces 503 instead of falling back to HARNESS_DATASETS_DIR.
+    with TestClient(create_app(database_url=url, dataset_path=tmp_path / "missing.jsonl")) as client:
+        assert client.get("/api/datasets").status_code == 503
+        assert client.post("/api/runs", json={"agent": "demo", "version": "missing-v1"}).status_code == 503
+
+    # When both datasets_dir and dataset_path are explicitly passed, datasets_dir still wins.
+    with TestClient(
+        create_app(database_url=url, datasets_dir=other_dir, dataset_path=single_file)
+    ) as client:
+        listed = client.get("/api/datasets")
+        assert listed.status_code == 200, listed.text
+        assert [item["id"] for item in listed.json()] == ["other_suite"]
