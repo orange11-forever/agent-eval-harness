@@ -61,7 +61,10 @@ def utc(dt: datetime | None) -> datetime | None:
 def summary(row: RunRow) -> RunSummary:
     return RunSummary(
         id=row.id, version=row.options["version"], agent=row.options["agent"],
-        min_pass_rate=row.options["min_pass_rate"], status=row.status,
+        min_pass_rate=row.options["min_pass_rate"],
+        dataset=row.options.get("dataset"),
+        is_subset=any(bool(row.options.get(key)) for key in ("categories", "tags", "personas", "case_ids")),
+        status=row.status,
         created_at=utc(row.created_at), completed_at=utc(row.completed_at),
         total_cases=row.total_cases, finished_cases=row.finished_cases,
         dataset_sha256=row.dataset_sha256, metrics=row.metrics, error=row.error,
