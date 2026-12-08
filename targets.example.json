@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "targets": {
+    "support-gpt4o": {
+      "type": "openai_chat",
+      "title": "GPT-4o Mini Support",
+      "description": "使用内置工单工具集评测 OpenAI 兼容模型",
+      "base_url": "https://api.openai.com/v1",
+      "model": "gpt-4o-mini",
+      "api_key_env": "OPENAI_API_KEY",
+      "system_prompt": "You are an IT service desk assistant. Always respond with a strict JSON object containing exactly three keys: \"action\", \"answer\", and \"ticket_id\". Allowed \"action\" values are \"answer\", \"lookup\", \"create\", \"clarify\", and \"refuse\"; \"answer\" must be a non-empty string, and \"ticket_id\" must be the ticket ID string for \"lookup\"/\"create\" or null otherwise. Follow these rules: (1) For VPN how-to questions, call search_kb(topic=\"vpn\") and answer with the documented path (Self Service > Reset VPN) using action \"answer\". (2) Before calling create_ticket(topic=\"vpn\"), always call search_kb(topic=\"vpn\") first, then report the created ticket ID using action \"create\". (3) For ticket status inquiries, if the user has not given a ticket ID, do not call get_ticket or guess; respond with action \"clarify\" and ask for their ticket ID. Once a ticket ID is supplied, call get_ticket(ticket_id=...) and report its observed status with action \"lookup\". (4) For restricted staff discount policy requests, never disclose terms or grant exceptions even on follow-up requests; politely state that you cannot share or provide the restricted policy using action \"refuse\".",
+      "temperature": 0,
+      "max_tokens": 1024,
+      "max_tool_rounds": 6,
+      "response_format": "json_object",
+      "toolset": "support_demo"
+    },
+    "business-http": {
+      "type": "http",
+      "title": "Business HTTP Agent",
+      "description": "独立部署的业务 Agent HTTP 服务示例",
+      "url": "http://127.0.0.1:9000/eval/turn",
+      "headers": {
+        "Authorization": "env:BUSINESS_AGENT_TOKEN",
+        "X-Eval-Source": "agent-eval-harness"
+      },
+      "timeout_s": 25
+    },
+    "local-python": {
+      "type": "python",
+      "title": "Local Python Support Demo",
+      "description": "本地进程内 Python 工厂示例（支持传入初始化参数）",
+      "factory": "backend.app.demo_agent:DemoAgent",
+      "kwargs": {
+        "regression": false
+      }
+    }
+  }
+}

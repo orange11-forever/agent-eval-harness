@@ -4,9 +4,10 @@ import {
   LoaderCircle, Play, RotateCw, X,
 } from "lucide-react";
 import {
-  caseHref, isActive, request, runHref,
+  caseHref, isActive, request, runHref, useResource,
   type Agent, type CaseStatus, type CaseSummary,
   type RunForm, type RunMetrics, type RunStatus, type RunSummary,
+  type TargetKind, type TargetSummary,
 } from "./api";
 import {
   caseLabels, dateTime, duration, integer,
@@ -232,17 +233,51 @@ export function CaseTable({ cases, runId }: { cases: CaseSummary[]; runId: strin
   );
 }
 
-const agentOptions: { id: Agent; title: string; hint: string }[] = [
-  { id: "demo", title: "demo", hint: "内置参考实现（工具顺序完整）" },
-  { id: "demo-regression", title: "demo-regression", hint: "内置回归示例（跳过开单前查库）" },
-  { id: "custom", title: "custom", hint: "自定义业务适配器（需配置 HARNESS_AGENT_FACTORY）" },
+const fallbackTargets: TargetSummary[] = [
+  {
+    id: "demo",
+    kind: "builtin",
+    title: "demo",
+    description: "内置参考实现（工具顺序完整）",
+    model: null,
+    configured: true,
+    status_hint: "",
+  },
+  {
+    id: "demo-regression",
+    kind: "builtin",
+    title: "demo-regression",
+    description: "内置回归示例（跳过开单前查库）",
+    model: null,
+    configured: true,
+    status_hint: "",
+  },
+  {
+    id: "custom",
+    kind: "builtin",
+    title: "custom",
+    description: "自定义业务适配器（需配置 HARNESS_AGENT_FACTORY）",
+    model: null,
+    configured: false,
+    status_hint: "请确认服务端已配置 HARNESS_AGENT_FACTORY",
+  },
 ];
+
+const targetKindLabels: Record<TargetKind, string> = {
+  builtin: "内置",
+  python: "Python",
+  http: "HTTP",
+  openai_chat: "OpenAI",
+};
 
 export function NewRunDrawer({ onClose, onCreated }: { onClose: () => void; onCreated: (run: RunSummary) => void }) {
   const submitting = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const targetsResource = useResource<TargetSummary[]>("/targets");
+  const targets = targetsResource.data ?? fallbackTargets;
   const [agent, setAgent] = useState<Agent>("demo");
   const [version, setVersion] = useState("demo-v1");
+  const [versionTouched, setVersionTouched] = useState(false);
   const [threshold, setThreshold] = useState("85");
   const [judge, setJudge] = useState(false);
   const [concurrency, setConcurrency] = useState("4");
@@ -250,6 +285,10 @@ export function NewRunDrawer({ onClose, onCreated }: { onClose: () => void; onCr
   const [retries, setRetries] = useState("1");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+
+  const targetsError = Boolean(targetsResource.error);
+  const selectedTarget = targets.find(item => item.id === agent);
+  const selectedUnconfigured = selectedTarget ? !selectedTarget.configured : false;
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -261,7 +300,7 @@ export function NewRunDrawer({ onClose, onCreated }: { onClose: () => void; onCr
   }, [busy, onClose]);
 
   function changeAgent(next: Agent) {
-    if (version === "demo-v1" || version === "demo-regression-v1" || version === "custom-v1") {
+    if (!versionTouched) {
       setVersion(next + "-v1");
     }
     setAgent(next);
@@ -270,6 +309,14 @@ export function NewRunDrawer({ onClose, onCreated }: { onClose: () => void; onCr
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (submitting.current) return;
+    if (targetsError) {
+      setError("请先重试加载目标列表。");
+      return;
+    }
+    if (selectedUnconfigured) {
+      setError(selectedTarget?.status_hint || "当前所选目标尚未完成配置，无法启动评测。");
+      return;
+    }
     if (!version.trim()) { setError("请输入版本名称。"); return; }
     submitting.current = true;
     setBusy(true);
@@ -315,24 +362,52 @@ export function NewRunDrawer({ onClose, onCreated }: { onClose: () => void; onCr
           <div className="drawer-body">
             <div className="form-field">
               <span>Agent 实现</span>
+              {targetsResource.error && (
+                <ErrorPanel
+                  message={"读取目标列表失败：" + targetsResource.error}
+                  retry={targetsResource.retry}
+                />
+              )}
               <div className="agent-cards" role="group" aria-label="选择 Agent 实现">
-                {agentOptions.map(opt => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    className="agent-option"
-                    aria-pressed={agent === opt.id}
-                    disabled={busy}
-                    onClick={() => changeAgent(opt.id)}
-                  >
-                    <div>
-                      <strong>{opt.title}</strong>
-                      <span>{opt.hint}</span>
-                    </div>
-                    {agent === opt.id && <Check size={15} />}
-                  </button>
-                ))}
+                {targets.map(opt => {
+                  const unconfigured = !opt.configured;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={"agent-option" + (unconfigured ? " unconfigured" : "")}
+                      aria-pressed={agent === opt.id}
+                      disabled={busy}
+                      onClick={() => changeAgent(opt.id)}
+                    >
+                      <div className="target-body">
+                        <div className="target-head">
+                          <strong>{opt.title}</strong>
+                          {opt.title !== opt.id && <code className="target-id">{opt.id}</code>}
+                          <div className="target-badges">
+                            <span className="target-kind">{targetKindLabels[opt.kind] ?? opt.kind}</span>
+                            {opt.model && <span className="target-model">{opt.model}</span>}
+                          </div>
+                        </div>
+                        {opt.description && <span className="target-desc">{opt.description}</span>}
+                        {unconfigured && (
+                          <span className="target-hint">
+                            <AlertCircle size={12} aria-hidden="true" />
+                            <span>{opt.status_hint || "尚未完成配置"}</span>
+                          </span>
+                        )}
+                      </div>
+                      {agent === opt.id && <Check size={15} />}
+                    </button>
+                  );
+                })}
               </div>
+              {selectedUnconfigured && selectedTarget && (
+                <div className="target-hint" role="status">
+                  <AlertCircle size={13} aria-hidden="true" />
+                  <span>所选目标暂不可用：{selectedTarget.status_hint || "请先完成环境变量或目标配置。"}</span>
+                </div>
+              )}
             </div>
 
             <label className="form-field">
@@ -343,7 +418,10 @@ export function NewRunDrawer({ onClose, onCreated }: { onClose: () => void; onCr
                 maxLength={100}
                 required
                 placeholder="例如 support-v2"
-                onChange={ev => setVersion(ev.target.value)}
+                onChange={ev => {
+                  setVersionTouched(true);
+                  setVersion(ev.target.value);
+                }}
                 disabled={busy}
               />
             </label>
@@ -399,7 +477,7 @@ export function NewRunDrawer({ onClose, onCreated }: { onClose: () => void; onCr
 
           <div className="drawer-foot">
             <button className="btn quiet" type="button" onClick={onClose} disabled={busy}>取消</button>
-            <button className="btn primary" type="submit" disabled={busy}>
+            <button className="btn primary" type="submit" disabled={busy || targetsError || selectedUnconfigured}>
               {busy ? <LoaderCircle size={15} className="spinner" /> : <Play size={14} />}
               {busy ? "创建中…" : "开始评测"}
             </button>
