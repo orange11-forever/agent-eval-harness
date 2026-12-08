@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "default": "golden_cases",
+  "datasets": {
+    "golden_cases": {
+      "title": "工单助手黄金集",
+      "description": "覆盖知识库问答、工单查询、参数澄清、多轮追问、工具顺序与策略边界的 6 条完整门禁基准用例。"
+    },
+    "smoke_cases": {
+      "title": "快速冒烟集",
+      "description": "精选 3 条带标签的核心路径用例，适合高频快速验证与按标签子集抽测。"
+    }
+  }
+}

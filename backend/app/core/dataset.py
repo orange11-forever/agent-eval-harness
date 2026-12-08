@@ -13,6 +13,26 @@ if not DEFAULT_DATASET.is_file():
     DEFAULT_DATASET = Path(sysconfig.get_path("data")) / "share" / "agent-eval-harness" / "golden_cases.jsonl"
 
 
+def resolve_default_datasets_dir() -> Path:
+    """Resolve the default datasets directory across repo checkouts, CWD mounts, and wheel installs."""
+    resolved = Path(__file__).resolve()
+    candidates: list[Path] = []
+    if len(resolved.parents) > 3:
+        candidates.append(resolved.parents[3] / "datasets")
+    candidates.append(Path.cwd() / "datasets")
+    data_dir = sysconfig.get_path("data")
+    if data_dir:
+        candidates.append(Path(data_dir) / "share" / "agent-eval-harness")
+    for candidate in candidates:
+        if candidate.is_dir() and (candidate / "golden_cases.jsonl").is_file():
+            return candidate
+    if data_dir:
+        wheel_dir = Path(data_dir) / "share" / "agent-eval-harness"
+        if wheel_dir.is_dir():
+            return wheel_dir
+    return DEFAULT_DATASET.parent
+
+
 def read_dataset(path: str | Path = DEFAULT_DATASET, *, display_name: str | None = None) -> tuple[list[GoldenCase], str]:
     path = Path(path)
     label = display_name or str(path)
