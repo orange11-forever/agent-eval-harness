@@ -47,8 +47,10 @@ class Runner:
         evaluators: Sequence[Evaluator] | None = None,
     ):
         if agent_factory is None:
-            if options.agent == "custom":
-                raise ValueError("A custom agent requires an explicit agent_factory.")
+            if options.agent not in {"demo", "demo-regression"}:
+                raise ValueError(
+                    f"Agent '{options.agent}' requires an explicit agent_factory."
+                )
             agent_factory = partial(
                 DemoAgent, regression=options.agent == "demo-regression"
             )

@@ -17,6 +17,8 @@ Rate = Annotated[float, Field(ge=0, le=1)]
 Nonnegative = Annotated[float, Field(ge=0)]
 CaseStatus = Literal["passed", "failed", "error", "timeout"]
 RunStatus = Literal["queued", "running", "completed", "failed"]
+TARGET_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+TargetKind = Literal["builtin", "python", "http", "openai_chat"]
 
 
 class ExpectedTool(Contract):
@@ -102,13 +104,23 @@ class GoldenCase(Contract):
 
 class RunOptions(Contract):
     version: str = Field(default="demo-v1", min_length=1, max_length=100)
-    agent: Literal["demo", "demo-regression", "custom"] = "demo"
+    agent: str = Field(default="demo", pattern=TARGET_ID_PATTERN)
     concurrency: int = Field(default=4, ge=1, le=64)
     timeout_s: float = Field(default=30, gt=0, le=600)
     timeout_breaker_threshold: int = Field(default=3, ge=0, le=10000)
     retries: int = Field(default=1, ge=0, le=5)
     min_pass_rate: Rate = 0.85
     judge: Literal["off", "llm"] = "off"
+
+
+class TargetSummary(Contract):
+    id: str
+    kind: TargetKind
+    title: str
+    description: str = ""
+    model: str | None = None
+    configured: bool = True
+    status_hint: str = ""
 
 
 class ToolCallRecord(Contract):
