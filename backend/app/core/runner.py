@@ -125,8 +125,10 @@ class Runner:
         steps: list[TrajectoryStep] = []
         scores: list[EvalScore] = []
         for attempt in range(1, self.options.retries + 2):
-            trace = AttemptTrace(attempt, started, len(steps), evaluation_id)
             deadline = loop.time() + self.options.timeout_s
+            trace = AttemptTrace(
+                attempt, started, len(steps), evaluation_id, deadline=deadline
+            )
             phase = "agent"
             retry = False
             error = None

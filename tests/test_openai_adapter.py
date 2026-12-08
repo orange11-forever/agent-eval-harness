@@ -40,6 +40,11 @@ def test_openai_config_validation_and_missing_env_vars(monkeypatch):
         OpenAIChatTargetConfig(base_url="https://api.example.test/v1", model="m", max_tool_rounds=21)
     with pytest.raises(ValidationError):
         OpenAIChatTargetConfig(base_url="https://api.example.test/v1", model="m", temperature=2.5)
+    with pytest.raises(ValidationError):
+        OpenAIChatTargetConfig(base_url="https://api.example.test/v1", model="m", timeout_s=0)
+    with pytest.raises(ValidationError):
+        OpenAIChatTargetConfig(base_url="https://api.example.test/v1", model="m", timeout_s=601)
+    assert OpenAIChatTargetConfig(base_url="https://api.example.test/v1", model="m", timeout_s=15).timeout_s == 15.0
 
     no_key_cfg = OpenAIChatTargetConfig(base_url="http://127.0.0.1:11434/v1", model="qwen2.5")
     assert missing_openai_env_vars(no_key_cfg) == []
@@ -351,6 +356,7 @@ def test_openai_error_mapping():
     for exc_or_code, expected in [
         (httpx.ReadTimeout("t"), TimeoutError),
         (httpx.ConnectError("refused"), TransientAgentError),
+        (httpx.DecodingError("corrupt gzip"), ValueError),
         (408, TimeoutError),
         (504, TimeoutError),
         (429, TransientAgentError),
@@ -748,5 +754,53 @@ def test_openai_tool_arguments_with_private_block_marker_do_not_crash():
     assert tool_steps[0].tool.error is not None
     assert tool_steps[1].tool is not None and tool_steps[1].tool.arguments == {}
     assert tool_steps[1].tool.error is not None
+
+
+def test_openai_adapter_respects_runner_timeout_budget_and_config_cap():
+    seen_timeouts = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_timeouts.append(req.extensions.get("timeout"))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "ok"},
+                    }
+                ]
+            },
+        )
+
+    case = GoldenCase(
+        id="openai_timeout",
+        title="OpenAI timeout",
+        category="llm",
+        turns=["ping"],
+        expected=Expectations(answer_pattern="^ok$"),
+    )
+
+    cfg_default = OpenAIChatTargetConfig(base_url="https://api.example.test/v1", model="m")
+    factory_default = build_openai_factory(cfg_default, transport=httpx.MockTransport(handler))
+    res_default = asyncio.run(
+        Runner(RunOptions(agent="gpt-test", timeout_s=120, retries=0), agent_factory=factory_default).run_case(case)
+    )
+    assert res_default.status == "passed"
+    assert seen_timeouts[0]["read"] > 30 and 100 <= seen_timeouts[0]["read"] <= 120
+
+    cfg_capped = OpenAIChatTargetConfig(
+        base_url="https://api.example.test/v1", model="m", timeout_s=15
+    )
+    factory_capped = build_openai_factory(cfg_capped, transport=httpx.MockTransport(handler))
+    res_capped = asyncio.run(
+        Runner(RunOptions(agent="gpt-test", timeout_s=120, retries=0), agent_factory=factory_capped).run_case(case)
+    )
+    assert res_capped.status == "passed"
+    assert seen_timeouts[1]["read"] == 15.0
+
+    # Outside Runner, timeout_s=None falls back to the 30s default.
+    assert asyncio.run(factory_default().respond("ping")) == "ok"
+    assert seen_timeouts[2]["read"] == 30.0
 
 

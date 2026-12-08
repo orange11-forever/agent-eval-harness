@@ -564,3 +564,42 @@ def test_idempotency_id_is_opaque_unique_per_evaluation_and_stable_on_retry():
         assert current_evaluation_id() is None
 
     asyncio.run(scenario())
+
+
+def test_current_remaining_timeout_tracks_active_attempt_deadline():
+    from time import perf_counter
+
+    from backend.app.core.tracer import AttemptTrace, current_remaining_timeout
+
+    assert current_remaining_timeout() is None
+
+    sync_trace = AttemptTrace(1, perf_counter(), 0, "eval-1", deadline=1e9)
+    with sync_trace.capture():
+        assert current_remaining_timeout() is None
+
+    observed = []
+
+    class Probe:
+        async def respond(self, _message):
+            observed.append(current_remaining_timeout())
+            return "ok"
+
+    async def scenario():
+        no_deadline = AttemptTrace(1, perf_counter(), 0, "eval-2")
+        with no_deadline.capture():
+            assert current_remaining_timeout() is None
+
+        expired = AttemptTrace(
+            1, perf_counter(), 0, "eval-3", deadline=asyncio.get_running_loop().time() - 5
+        )
+        with expired.capture():
+            assert current_remaining_timeout() == 0.001
+
+        runner = Runner(RunOptions(timeout_s=90, retries=0), agent_factory=Probe)
+        res = await runner.run_case(case("ok", "go"))
+        assert res.status == "passed"
+        assert len(observed) == 1 and observed[0] is not None
+        assert 30 < observed[0] <= 90
+
+    asyncio.run(scenario())
+    assert current_remaining_timeout() is None

@@ -24,6 +24,8 @@ def test_http_config_rejects_bad_url_and_missing_env(monkeypatch):
         HttpTargetConfig(url="https://")
     with pytest.raises(ValidationError):
         HttpTargetConfig(url="https://agent.local/turn", headers={"Authorization": "env:123BAD"})
+    with pytest.raises(ValidationError):
+        HttpTargetConfig(url="https://agent.local/turn", headers={"Authorization": "env:GOOD_KEY\n"})
     cfg = HttpTargetConfig(
         url="https://agent.local/turn",
         headers={"Authorization": "env:MISSING_HTTP_KEY", "X-Other": "env:MISSING_B", "X-Dup": "env:MISSING_HTTP_KEY"},
@@ -108,6 +110,12 @@ def test_http_adapter_timeout_transient_and_oversized_errors():
     with pytest.raises(TransientAgentError):
         asyncio.run(build_http_factory(cfg, transport=httpx.MockTransport(transport_err_handler))().respond("hi"))
 
+    def decoding_err_handler(_):
+        raise httpx.DecodingError("corrupt gzip")
+
+    with pytest.raises(ValueError, match="undecodable"):
+        asyncio.run(build_http_factory(cfg, transport=httpx.MockTransport(decoding_err_handler))().respond("hi"))
+
     for code, exc_cls in [
         (408, TimeoutError),
         (504, TimeoutError),
@@ -191,3 +199,39 @@ def test_http_adapter_redacts_secrets_in_tool_arguments_and_errors(monkeypatch):
     assert tool_steps[0].tool.error == "failed with [redacted]"
     serialized = json.dumps(result.model_dump(mode="json"))
     assert "dXNlcjpwYXNzOTk5" not in serialized
+
+
+def test_http_adapter_respects_runner_timeout_budget_and_config_cap():
+    seen_timeouts = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_timeouts.append(request.extensions.get("timeout"))
+        return httpx.Response(200, json={"output": "ok"})
+
+    case = GoldenCase(
+        id="http_timeout",
+        title="HTTP timeout",
+        category="http",
+        turns=["ping"],
+        expected=Expectations(answer_pattern="^ok$"),
+    )
+
+    cfg_default = HttpTargetConfig(url="https://agent.local/turn")
+    factory_default = build_http_factory(cfg_default, transport=httpx.MockTransport(handler))
+    res_default = asyncio.run(
+        Runner(RunOptions(agent="http-test", timeout_s=120, retries=0), agent_factory=factory_default).run_case(case)
+    )
+    assert res_default.status == "passed"
+    assert seen_timeouts[0]["read"] > 30 and 100 <= seen_timeouts[0]["read"] <= 120
+
+    cfg_capped = HttpTargetConfig(url="https://agent.local/turn", timeout_s=15)
+    factory_capped = build_http_factory(cfg_capped, transport=httpx.MockTransport(handler))
+    res_capped = asyncio.run(
+        Runner(RunOptions(agent="http-test", timeout_s=120, retries=0), agent_factory=factory_capped).run_case(case)
+    )
+    assert res_capped.status == "passed"
+    assert seen_timeouts[1]["read"] == 15.0
+
+    # Outside Runner, timeout_s=None falls back to the 30s default.
+    assert asyncio.run(factory_default().respond("ping")) == "ok"
+    assert seen_timeouts[2]["read"] == 30.0

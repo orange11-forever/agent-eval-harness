@@ -1920,6 +1920,10 @@ td small {
   border-color: var(--warn);
 }
 
+.agent-option > svg {
+  flex-shrink: 0;
+}
+
 .target-body {
   min-width: 0;
   flex: 1;

@@ -17,7 +17,12 @@ from pydantic import Field, JsonValue, field_validator
 
 from backend.app.core.adapters.python_adapter import load_factory
 from backend.app.core.runner import TransientAgentError
-from backend.app.core.tracer import public_value, record_tool, record_usage
+from backend.app.core.tracer import (
+    current_remaining_timeout,
+    public_value,
+    record_tool,
+    record_usage,
+)
 from backend.app.demo_agent.agent import SupportTools
 from backend.app.models.trace import Contract
 
@@ -145,6 +150,7 @@ class OpenAIChatTargetConfig(Contract):
     max_tool_rounds: int = Field(default=6, ge=0, le=20)
     response_format: Literal["text", "json_object"] = "text"
     toolset: str | None = None
+    timeout_s: float | None = Field(default=None, gt=0, le=600)
 
     @field_validator("base_url")
     @classmethod
@@ -410,9 +416,15 @@ class OpenAIChatSession:
         if include_tools and self._tool_schemas:
             payload["tools"] = self._tool_schemas
 
+        remaining = current_remaining_timeout()
+        timeout = min(
+            (t for t in (self._config.timeout_s, remaining) if t is not None),
+            default=_DEFAULT_TIMEOUT_S,
+        )
+
         try:
             async with httpx.AsyncClient(
-                transport=self._transport, timeout=_DEFAULT_TIMEOUT_S
+                transport=self._transport, timeout=timeout
             ) as client:
                 async with client.stream(
                     "POST", self._endpoint, headers=headers, json=payload
@@ -439,6 +451,8 @@ class OpenAIChatSession:
             raise TimeoutError("OpenAI target request timed out.") from exc
         except httpx.TransportError as exc:
             raise TransientAgentError("OpenAI target transport failed.") from exc
+        except httpx.DecodingError as exc:
+            raise ValueError("OpenAI target returned an undecodable response.") from exc
 
         try:
             decoded = json.loads(bytes(body), parse_constant=_nonfinite)

@@ -206,3 +206,24 @@ def test_registry_validation_and_env_handling(tmp_path, monkeypatch):
     assert by_id["custom"].configured is True
     assert by_id["custom"].status_hint == ""
     assert type(reg.resolve_factory("custom")()).__name__ == "deque"
+
+
+def test_registry_loads_utf8_bom_targets_file(tmp_path):
+    bom_file = tmp_path / "bom_targets.json"
+    payload = json.dumps(
+        {
+            "version": 1,
+            "targets": {
+                "bom-py": {
+                    "type": "python",
+                    "title": "BOM Target",
+                    "factory": "collections:deque",
+                }
+            },
+        }
+    )
+    bom_file.write_bytes(b"\xef\xbb\xbf" + payload.encode("utf-8"))
+    reg = load_registry(bom_file)
+    by_id = {t.id: t for t in reg.list_summaries()}
+    assert by_id["bom-py"].title == "BOM Target"
+    assert by_id["bom-py"].configured is True

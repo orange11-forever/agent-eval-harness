@@ -219,7 +219,7 @@ def load_registry(path: str | Path | None = None) -> TargetRegistry:
 
     file_path = Path(text_path)
     try:
-        raw_text = file_path.read_text(encoding="utf-8")
+        raw_text = file_path.read_text(encoding="utf-8-sig")
         decoded = json.loads(
             raw_text,
             parse_constant=_nonfinite,

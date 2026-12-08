@@ -16,6 +16,7 @@ from backend.app.core.runner import TransientAgentError
 from backend.app.core.tracer import (
     TokenSource,
     current_evaluation_id,
+    current_remaining_timeout,
     public_value,
     record_decision,
     record_tool,
@@ -25,7 +26,7 @@ from backend.app.models.trace import Contract
 
 
 _ENV_PREFIX = "env:"
-_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 _SECRET_HEADER_RE = re.compile(
     r"(?:apikey|authorization|auth|bearer|cookie|credential|password|passwd|passphrase|privatekey|secret|token)s?$"
 )
@@ -203,10 +204,10 @@ class HttpAgentSession:
         if evaluation_id is not None:
             headers["X-Idempotency-Key"] = f"{evaluation_id}:{self.turn}"
 
-        timeout = (
-            self._config.timeout_s
-            if self._config.timeout_s is not None
-            else _DEFAULT_TIMEOUT_S
+        remaining = current_remaining_timeout()
+        timeout = min(
+            (t for t in (self._config.timeout_s, remaining) if t is not None),
+            default=_DEFAULT_TIMEOUT_S,
         )
         try:
             async with httpx.AsyncClient(
@@ -235,6 +236,8 @@ class HttpAgentSession:
             raise TimeoutError("HTTP agent request timed out.") from exc
         except httpx.TransportError as exc:
             raise TransientAgentError("HTTP agent transport failed.") from exc
+        except httpx.DecodingError as exc:
+            raise ValueError("HTTP agent returned an undecodable response.") from exc
 
         try:
             decoded = json.loads(bytes(body), parse_constant=_nonfinite)

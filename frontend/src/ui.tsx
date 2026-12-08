@@ -258,8 +258,8 @@ const fallbackTargets: TargetSummary[] = [
     title: "custom",
     description: "自定义业务适配器（需配置 HARNESS_AGENT_FACTORY）",
     model: null,
-    configured: true,
-    status_hint: "",
+    configured: false,
+    status_hint: "请确认服务端已配置 HARNESS_AGENT_FACTORY",
   },
 ];
 
@@ -286,6 +286,7 @@ export function NewRunDrawer({ onClose, onCreated }: { onClose: () => void; onCr
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
+  const targetsError = Boolean(targetsResource.error);
   const selectedTarget = targets.find(item => item.id === agent);
   const selectedUnconfigured = selectedTarget ? !selectedTarget.configured : false;
 
@@ -308,6 +309,10 @@ export function NewRunDrawer({ onClose, onCreated }: { onClose: () => void; onCr
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (submitting.current) return;
+    if (targetsError) {
+      setError("请先重试加载目标列表。");
+      return;
+    }
     if (selectedUnconfigured) {
       setError(selectedTarget?.status_hint || "当前所选目标尚未完成配置，无法启动评测。");
       return;
@@ -380,7 +385,7 @@ export function NewRunDrawer({ onClose, onCreated }: { onClose: () => void; onCr
                           <strong>{opt.title}</strong>
                           {opt.title !== opt.id && <code className="target-id">{opt.id}</code>}
                           <div className="target-badges">
-                            <span className="target-kind">{targetKindLabels[opt.kind]}</span>
+                            <span className="target-kind">{targetKindLabels[opt.kind] ?? opt.kind}</span>
                             {opt.model && <span className="target-model">{opt.model}</span>}
                           </div>
                         </div>
@@ -472,7 +477,7 @@ export function NewRunDrawer({ onClose, onCreated }: { onClose: () => void; onCr
 
           <div className="drawer-foot">
             <button className="btn quiet" type="button" onClick={onClose} disabled={busy}>取消</button>
-            <button className="btn primary" type="submit" disabled={busy || selectedUnconfigured}>
+            <button className="btn primary" type="submit" disabled={busy || targetsError || selectedUnconfigured}>
               {busy ? <LoaderCircle size={15} className="spinner" /> : <Play size={14} />}
               {busy ? "创建中…" : "开始评测"}
             </button>

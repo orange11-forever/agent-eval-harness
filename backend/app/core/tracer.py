@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import math
@@ -159,12 +160,19 @@ class _Usage:
 
 class AttemptTrace:
     def __init__(
-        self, attempt: int, case_started_at: float, first_index: int, evaluation_id: str
+        self,
+        attempt: int,
+        case_started_at: float,
+        first_index: int,
+        evaluation_id: str,
+        *,
+        deadline: float | None = None,
     ):
         self.attempt = attempt
         self.case_started_at = case_started_at
         self.first_index = first_index
         self.evaluation_id = evaluation_id
+        self.deadline = deadline
         self.steps: list[TrajectoryStep] = []
         self.active = False
         self.last_turn: int | None = None
@@ -251,6 +259,19 @@ def current_evaluation_id() -> str | None:
     """Opaque per-evaluation UUID, stable on retries, for adapter-side idempotency keys."""
     trace = _active()
     return trace.evaluation_id if trace is not None else None
+
+
+def current_remaining_timeout() -> float | None:
+    """Remaining seconds in the active attempt's timeout budget, or None if unavailable."""
+    trace = _active()
+    if trace is None or trace.deadline is None:
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    remaining = trace.deadline - loop.time()
+    return max(0.001, remaining)
 
 
 @contextmanager
