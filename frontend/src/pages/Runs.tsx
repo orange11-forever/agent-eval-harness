@@ -2,7 +2,7 @@ import { useState } from "react";
 import { ChevronLeft, ChevronRight, GitCompareArrows, Search } from "lucide-react";
 import {
   apiRun, compareHref, isActive, isMeasured, issuesHref, runHref,
-  useResource, type Run, type RunStatus, type RunSummary,
+  useResource, type Persona, type Run, type RunStatus, type RunSummary,
 } from "../api";
 import { dateTime, integer, percent } from "../format";
 import {
@@ -56,7 +56,7 @@ export function RunsPage({ runs, start }: { runs: RunSummary[]; start: () => voi
   const searchValue = search.trim().toLowerCase();
   const list = runs.filter(run =>
     (!status || run.status === status || (status === "running" && run.status === "queued")) &&
-    [run.id, run.version, run.agent].some(value => value.toLowerCase().includes(searchValue)),
+    [run.id, run.version, run.agent, run.dataset ?? ""].some(value => value.toLowerCase().includes(searchValue)),
   );
   const visiblePage = Math.min(page, Math.max(0, Math.ceil(list.length / 15) - 1));
 
@@ -77,7 +77,7 @@ export function RunsPage({ runs, start }: { runs: RunSummary[]; start: () => voi
           ))}
         </div>
         <SearchBox
-          label="搜索版本、Agent 或 ID"
+          label="搜索版本、Agent、数据集或 ID"
           value={search}
           onChange={v => { setSearch(v); setPage(0); }}
         />
@@ -147,6 +147,25 @@ function RunCases({ run, issuesOnly }: { run: Run; issuesOnly: boolean }) {
   );
 }
 
+const personaLabels: Record<Persona, string> = {
+  normal: "常规",
+  ambiguous: "追问",
+  boundary: "边界",
+};
+
+function subsetSummaryText(run: Run): string | null {
+  const opts = run.options;
+  if (!opts) return null;
+  const parts: string[] = [];
+  if (opts.categories?.length) parts.push(`分类: ${opts.categories.join(", ")}`);
+  if (opts.tags?.length) parts.push(`标签: ${opts.tags.join(", ")}`);
+  if (opts.personas?.length) {
+    parts.push(`画像: ${opts.personas.map(p => personaLabels[p] ?? p).join(", ")}`);
+  }
+  if (opts.case_ids?.length) parts.push(`用例: ${integer(opts.case_ids.length)} 条`);
+  return parts.length > 0 ? parts.join(" / ") : null;
+}
+
 export function RunPage({ id, runs, issuesOnly }: { id: string; runs: RunSummary[]; issuesOnly: boolean }) {
   const data = useResource<Run>(apiRun(id), isActive);
   const run = data.data;
@@ -154,6 +173,8 @@ export function RunPage({ id, runs, issuesOnly }: { id: string; runs: RunSummary
     ? runs.find(r => r.id !== run.id && isMeasured(r) && r.dataset_sha256 === run.dataset_sha256)
       ?? runs.find(r => r.id !== run.id && isMeasured(r))
     : undefined;
+  const subsetSummary = run ? subsetSummaryText(run) : null;
+  const datasetLabel = run ? (run.dataset ?? run.options?.dataset ?? "默认") : "默认";
 
   return (
     <>
@@ -165,6 +186,8 @@ export function RunPage({ id, runs, issuesOnly }: { id: string; runs: RunSummary
             <div className="page-bar-title">
               <h1>{run.version}</h1>
               <span className="tag">{run.agent}</span>
+              {run.dataset && <span className="tag">{run.dataset}</span>}
+              {run.is_subset && <span className="badge active">子集</span>}
               <RunBadge status={run.status} />
               {run.metrics && <GateBadge passed={run.metrics.gate_passed} />}
               <span className="page-bar-sub">{dateTime(run.created_at)}</span>
@@ -202,6 +225,8 @@ export function RunPage({ id, runs, issuesOnly }: { id: string; runs: RunSummary
             <dl className="meta-grid">
               <div><dt>门禁阈值</dt><dd className="mono">{percent(run.min_pass_rate)}</dd></div>
               <div><dt>完成时间</dt><dd className="mono">{dateTime(run.completed_at)}</dd></div>
+              <div><dt>数据集</dt><dd className="mono">{datasetLabel}</dd></div>
+              {subsetSummary && <div><dt>子集筛选</dt><dd>{subsetSummary}</dd></div>}
               {run.options && (
                 <>
                   <div><dt>LLM 裁判</dt><dd className="mono">{run.options.judge === "llm" ? "已启用" : "关闭"}</dd></div>

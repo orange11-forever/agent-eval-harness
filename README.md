@@ -39,7 +39,7 @@
 - **中性浅/深双主题**：极简 Zinc 色板与 232px 左侧边栏布局，支持一键切换浅色/炭黑深色模式并持久化。
 - **高效概览与版本对比**：KPI 指标栏、双主题趋势折线图、四维度水平进度条（对比页支持基线/候选双条与百分点 Delta）。
 - **DevTools 级轨迹回放**：左侧瀑布流耗时比例条（支持键盘 `↑`/`↓` 步进与空格播放），右侧 Inspector 与最终输出支持 JSON 语法高亮与一键复制。
-- **灵活新建评测抽屉**：快捷键 `N` 呼出右侧抽屉，动态加载 `GET /api/targets` 注册目标（内置、Python、HTTP、OpenAI 兼容），未就绪目标展示配置提示并禁用提交，支持配置并发度、超时、重试和 LLM 裁判。
+- **灵活新建评测抽屉与数据集浏览**：新增只读 **「数据集」** 页面用于浏览用例、轮次与预期配置，支持按分类、标签、画像筛选并一键带入新建抽屉；快捷键 `N` 呼出右侧抽屉，动态加载 `GET /api/targets` 注册目标与 `GET /api/datasets` 数据集，支持按分类 / 标签 / 画像 / 用例 ID 进行子集筛选（实时统计匹配用例数），未就绪目标或无效数据集展示配置提示并禁用提交，同时支持并发度、超时、重试与 LLM 裁判配置。
 
 ## 本地启动
 
@@ -66,10 +66,12 @@ npm run dev
 
 ## 黄金集与 CI 门禁
 
-`datasets/golden_cases.jsonl` 每行一个用例。`turns` 按顺序驱动同一个会话，`persona` 标注常规用户、模糊追问或受限请求。模拟器只向被测 Agent 传入当前用户消息，`expected` 和 `rubric` 由评估器读取。以下是一条可独立加入自定义数据集的用例：
+框架默认从多数据集目录 `HARNESS_DATASETS_DIR`（默认 `datasets/`）发现并加载评测集：目录内包含 `datasets.json` 清单文件以及多个 `.jsonl` 数据集（内置 `golden_cases.jsonl` 全量黄金集与 `smoke_cases.jsonl` 冒烟集），同时保留单文件环境变量 `HARNESS_DATASET` 的向后兼容。
+
+每个 `.jsonl` 文件每行对应一条 `GoldenCase` 用例。`turns` 按顺序驱动同一个会话，`persona` 标注常规用户（`normal`）、模糊追问（`ambiguous`）或受限请求（`boundary`），可选的 `tags` 字符串列表用于按主题或回归维度分组筛选。模拟器只向被测 Agent 传入当前用户消息，`expected` 和 `rubric` 由评估器读取。以下是一条可独立加入自定义数据集的用例：
 
 ```json
-{"id":"ask_for_id","title":"Ask for a ticket ID","category":"tool-arguments","persona":"ambiguous","turns":["What is the status of my ticket?"],"expected":{"answer_pattern":"(?i)ticket ID","tools":[]}}
+{"id":"ask_for_id","title":"Ask for a ticket ID","category":"tool-arguments","persona":"ambiguous","tags":["smoke","clarification"],"turns":["What is the status of my ticket?"],"expected":{"answer_pattern":"(?i)ticket ID","tools":[]}}
 ```
 
 | 配置 | 检查方式 |
@@ -79,21 +81,27 @@ npm run dev
 | `expected.tools` | 依次匹配工具名、显式提供的完整参数及调用成功状态。空数组要求零次调用，省略该字段会跳过工具准确率检查。 |
 | `expected.max_repeats` | 每一用户轮次中相同工具与参数允许出现的次数，默认 2 次。 |
 | `expected.per_turn` | 用 `turn`（从 1 开始）为某轮单独指定 `tools`、`answer_pattern` 或 `output_schema`。例如第 1 轮追问 ID，第 2 轮收到 ID 后再查询。 |
+| `tags` | 可选标签列表（`string[]`），用于工作台和 pytest `--eval-tag` 子集筛选。 |
 | `rubric` | 将维度名映射到判分说明。开启模型裁判后，每个维度均须达到 0.8。 |
 
 ```sh
 python -m pytest tests/test_golden.py --eval-agent=demo-regression --min-pass-rate=0.85 --eval-report=artifacts/regression.json
-python -m pytest tests/test_golden.py --eval-dataset=datasets/golden_cases.jsonl --eval-concurrency=4 --eval-timeout=30 --eval-retries=1
+python -m pytest tests/test_golden.py --eval-datasets-dir=datasets --eval-dataset=smoke --eval-concurrency=4 --eval-timeout=30 --eval-retries=1
+python -m pytest tests/test_golden.py --eval-dataset=datasets/golden_cases.jsonl --eval-category=tool-arguments --eval-tag=smoke --eval-persona=ambiguous --eval-case-id=ask_for_id
 ```
 
-每个用例须通过全部适用断言。通过率分母包括失败、运行错误和超时用例。pytest 将未通过的黄金用例逐条标记为 `XFAIL`，插件按整组阈值裁决。第一条命令的预期结果为 `5/6`、退出码 `1`。显式门禁或报告要求执行完整数据集，漏跑用例也会阻断；其他单元测试失败保留其失败退出码。GitHub Actions 运行 SQLite 和 PostgreSQL 集成测试、同一门禁以及前端构建，并上传 JSON 报告。仓库管理员可在分支保护中将 `evaluate` 和 `dashboard` 设为必需检查。
+可通过 `--eval-datasets-dir` 指定数据集目录、`--eval-dataset=<id|path>` 选择清单 ID 或直接指定 JSONL 路径，并结合 `--eval-category`、`--eval-tag`、`--eval-persona`、`--eval-case-id`（均支持重复传入）执行子集验证。
+
+每个用例须通过全部适用断言。通过率分母包括失败、运行错误和超时用例。pytest 将未通过的黄金用例逐条标记为 `XFAIL`，插件按整组阈值裁决。第一条命令的预期结果为 `5/6`、退出码 `1`。显式门禁或报告要求执行完整数据集（或当前筛选子集），漏跑用例也会阻断；其他单元测试失败保留其失败退出码。GitHub Actions 运行 SQLite 和 PostgreSQL 集成测试、同一门禁以及前端构建，并上传 JSON 报告。仓库管理员可在分支保护中将 `evaluate` 和 `dashboard` 设为必需检查。
 
 ## API 与持久化
 
 | 方法与路径 | 用途 |
 | --- | --- |
 | `GET /api/targets` | 返回内置与 `HARNESS_TARGETS_FILE` 注册的评测目标摘要（类型、模型与就绪状态，不泄露密钥或 URL）。 |
-| `POST /api/runs` | 提交配置并返回 HTTP 202 与运行 ID。 |
+| `GET /api/datasets` | 列出已注册的数据集摘要（ID、标题、默认标记、校验状态、用例数及分类/标签/画像维度）。 |
+| `GET /api/datasets/{id}` | 读取指定数据集的只读详情与用例预览列表。 |
+| `POST /api/runs` | 提交配置（支持可选 `dataset` 与 `categories` / `tags` / `personas` / `case_ids` 子集筛选）并返回 HTTP 202 与运行 ID。 |
 | `GET /api/runs?limit=50` | 按时间倒序返回摘要，支持 1–500 条。 |
 | `GET /api/runs/{id}` | 查看运行状态、参数、进度、指标与用例目录。 |
 | `GET /api/runs/{id}/cases/{case_id}` | 读取该用例所有尝试的 Trace、最终输出和扣分理由。 |
@@ -150,4 +158,4 @@ docker compose up --build
 
 看板位于 `http://127.0.0.1:8080`。Compose 默认启动 PostgreSQL 16 并使用 `pgdata` 卷。数据库连接可通过 `DATABASE_URL` 配置，例如 `postgresql+asyncpg://user:password@host/dbname`。示例端口绑定回环地址，Compose 凭据用于本机开发；接入团队环境时，通过认证代理限制任务触发和 Trace 读取，并配置数据库凭据、备份及留存期限。
 
-Compose 会将 `HARNESS_AGENT_FACTORY`、`HARNESS_TARGETS_FILE`、`HARNESS_DATASET` 和 `HARNESS_MAX_ACTIVE_RUNS` 传给 API。对于镜像外的业务模块、`targets.json` 和数据集，可在 Compose 覆盖文件的 `api.volumes` 中将其只读挂载到 `/app`，工厂名、目标配置和数据集路径按容器内的位置填写。
+Compose 会将 `HARNESS_AGENT_FACTORY`、`HARNESS_TARGETS_FILE`、`HARNESS_DATASETS_DIR`、`HARNESS_DATASET` 和 `HARNESS_MAX_ACTIVE_RUNS` 传给 API。对于镜像外的业务模块、`targets.json` 和数据集目录/文件，可在 Compose 覆盖文件的 `api.volumes` 中将其只读挂载到 `/app`，工厂名、目标配置和数据集路径按容器内的位置填写。

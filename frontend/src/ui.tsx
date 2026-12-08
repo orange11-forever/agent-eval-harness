@@ -4,9 +4,10 @@ import {
   LoaderCircle, Play, RotateCw, X,
 } from "lucide-react";
 import {
-  caseHref, isActive, request, runHref, useResource,
+  apiDataset, caseHref, isActive, request, runHref, useResource,
   type Agent, type CaseStatus, type CaseSummary,
-  type RunForm, type RunMetrics, type RunStatus, type RunSummary,
+  type DatasetDetail, type DatasetSummary, type Persona,
+  type RunForm, type RunMetrics, type RunPreset, type RunStatus, type RunSummary,
   type TargetKind, type TargetSummary,
 } from "./api";
 import {
@@ -165,7 +166,10 @@ export function RunTable({ runs }: { runs: RunSummary[] }) {
             <tr key={run.id}>
               <td>
                 <a className="row-link" href={runHref(run.id)}>{run.version}</a>
-                <small className="code">{run.agent} · {shortId(run.id)}</small>
+                <small className="code run-subline">
+                  <span>{run.agent} · {run.dataset ? `${run.dataset} · ${shortId(run.id)}` : shortId(run.id)}</span>
+                  {run.is_subset && <span className="tag tag-compact">子集</span>}
+                </small>
               </td>
               <td className="compact muted">{dateTime(run.created_at)}</td>
               <td><RunBadge status={run.status} /></td>
@@ -270,14 +274,45 @@ const targetKindLabels: Record<TargetKind, string> = {
   openai_chat: "OpenAI",
 };
 
-export function NewRunDrawer({ onClose, onCreated }: { onClose: () => void; onCreated: (run: RunSummary) => void }) {
+const personaLabels: Record<Persona, string> = {
+  normal: "常规",
+  ambiguous: "追问",
+  boundary: "边界",
+};
+
+function toggleItem<T>(list: T[], item: T): T[] {
+  return list.includes(item) ? list.filter(v => v !== item) : [...list, item];
+}
+
+export function NewRunDrawer({ onClose, onCreated, initialPreset }: {
+  onClose: () => void;
+  onCreated: (run: RunSummary) => void;
+  initialPreset?: RunPreset;
+}) {
   const submitting = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const targetsResource = useResource<TargetSummary[]>("/targets");
   const targets = targetsResource.data ?? fallbackTargets;
+  const datasetsResource = useResource<DatasetSummary[]>("/datasets");
+  const datasets = datasetsResource.data ?? [];
+
   const [agent, setAgent] = useState<Agent>("demo");
   const [version, setVersion] = useState("demo-v1");
   const [versionTouched, setVersionTouched] = useState(false);
+  const [datasetId, setDatasetId] = useState<string>(() => initialPreset?.dataset ?? "");
+  const [categories, setCategories] = useState<string[]>(() => initialPreset?.categories ?? []);
+  const [tags, setTags] = useState<string[]>(() => initialPreset?.tags ?? []);
+  const [personas, setPersonas] = useState<Persona[]>(() => initialPreset?.personas ?? []);
+  const [caseIds, setCaseIds] = useState<string[]>(() => initialPreset?.case_ids ?? []);
+  const hasInitialFilters = Boolean(
+    initialPreset && (
+      (initialPreset.categories?.length ?? 0) > 0 ||
+      (initialPreset.tags?.length ?? 0) > 0 ||
+      (initialPreset.personas?.length ?? 0) > 0 ||
+      (initialPreset.case_ids?.length ?? 0) > 0
+    ),
+  );
+  const [subsetOpen, setSubsetOpen] = useState(hasInitialFilters);
   const [threshold, setThreshold] = useState("85");
   const [judge, setJudge] = useState(false);
   const [concurrency, setConcurrency] = useState("4");
@@ -289,6 +324,36 @@ export function NewRunDrawer({ onClose, onCreated }: { onClose: () => void; onCr
   const targetsError = Boolean(targetsResource.error);
   const selectedTarget = targets.find(item => item.id === agent);
   const selectedUnconfigured = selectedTarget ? !selectedTarget.configured : false;
+
+  const defaultDataset = datasets.find(ds => ds.is_default) ?? datasets[0];
+  const activeDatasetId = datasetId || defaultDataset?.id || "";
+  const selectedDataset = datasets.find(ds => ds.id === activeDatasetId);
+
+  const detailResource = useResource<DatasetDetail>(
+    selectedDataset?.valid ? apiDataset(selectedDataset.id) : null,
+  );
+  const detail = detailResource.data;
+
+  const hasSubsetFilters =
+    categories.length > 0 || tags.length > 0 || personas.length > 0 || caseIds.length > 0;
+  const matchedCases = detail
+    ? detail.cases.filter(item =>
+        (categories.length === 0 || categories.includes(item.category)) &&
+        (tags.length === 0 || tags.some(t => item.tags.includes(t))) &&
+        (personas.length === 0 || personas.includes(item.persona)) &&
+        (caseIds.length === 0 || caseIds.includes(item.id)),
+      )
+    : [];
+  const totalCount = detail?.cases.length ?? selectedDataset?.case_count ?? 0;
+  const matchedCount = detail ? matchedCases.length : totalCount;
+
+  const datasetsError = Boolean(datasetsResource.error);
+  const datasetMissing = Boolean(datasetsResource.data && !selectedDataset);
+  const datasetInvalid = Boolean(datasetsResource.data && selectedDataset && !selectedDataset.valid);
+  const subsetEmpty = Boolean(detail && matchedCount === 0);
+  const submitDisabled =
+    busy || targetsError || selectedUnconfigured ||
+    datasetsError || datasetMissing || datasetInvalid || subsetEmpty;
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -306,6 +371,22 @@ export function NewRunDrawer({ onClose, onCreated }: { onClose: () => void; onCr
     setAgent(next);
   }
 
+  function changeDataset(nextId: string) {
+    if (nextId === activeDatasetId) return;
+    setDatasetId(nextId);
+    setCategories([]);
+    setTags([]);
+    setPersonas([]);
+    setCaseIds([]);
+  }
+
+  function clearSubsetFilters() {
+    setCategories([]);
+    setTags([]);
+    setPersonas([]);
+    setCaseIds([]);
+  }
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (submitting.current) return;
@@ -315,6 +396,22 @@ export function NewRunDrawer({ onClose, onCreated }: { onClose: () => void; onCr
     }
     if (selectedUnconfigured) {
       setError(selectedTarget?.status_hint || "当前所选目标尚未完成配置，无法启动评测。");
+      return;
+    }
+    if (datasetsError) {
+      setError("请先重试加载数据集列表。");
+      return;
+    }
+    if (datasetMissing) {
+      setError("请选择有效的数据集。");
+      return;
+    }
+    if (datasetInvalid && selectedDataset) {
+      setError(selectedDataset.error || "当前所选数据集校验失败，无法启动评测。");
+      return;
+    }
+    if (subsetEmpty) {
+      setError("当前筛选条件未匹配任何用例，请调整后再运行。");
       return;
     }
     if (!version.trim()) { setError("请输入版本名称。"); return; }
@@ -330,6 +427,11 @@ export function NewRunDrawer({ onClose, onCreated }: { onClose: () => void; onCr
         concurrency: Number(concurrency) || 4,
         timeout_s: Number(timeoutS) || 30,
         retries: Math.max(0, Number(retries) || 0),
+        ...(selectedDataset ? { dataset: selectedDataset.id } : {}),
+        ...(categories.length > 0 ? { categories } : {}),
+        ...(tags.length > 0 ? { tags } : {}),
+        ...(personas.length > 0 ? { personas } : {}),
+        ...(caseIds.length > 0 ? { case_ids: caseIds } : {}),
       };
       const run = await request<RunSummary>("/runs", {
         method: "POST",
@@ -344,6 +446,16 @@ export function NewRunDrawer({ onClose, onCreated }: { onClose: () => void; onCr
       setBusy(false);
     }
   }
+
+  const subsetSummary = detail
+    ? (hasSubsetFilters
+      ? `子集筛选（将运行 ${integer(matchedCount)} / ${integer(totalCount)} 条用例）`
+      : `子集筛选（将运行全部 ${integer(totalCount)} 条用例）`)
+    : selectedDataset && !selectedDataset.valid
+      ? "子集筛选（数据集校验失败）"
+      : detailResource.loading && selectedDataset?.valid
+        ? "子集筛选（正在读取用例…）"
+        : "子集筛选";
 
   return (
     <div
@@ -409,6 +521,193 @@ export function NewRunDrawer({ onClose, onCreated }: { onClose: () => void; onCr
                 </div>
               )}
             </div>
+
+            <div className="form-field">
+              <span>数据集</span>
+              {datasetsResource.error && (
+                <ErrorPanel
+                  message={"读取数据集列表失败：" + datasetsResource.error}
+                  retry={datasetsResource.retry}
+                />
+              )}
+              {!datasetsResource.error && datasetsResource.loading && !datasetsResource.data && (
+                <small>正在读取数据集列表…</small>
+              )}
+              {!datasetsResource.error && datasetsResource.data && datasets.length === 0 && (
+                <div className="target-hint" role="status">
+                  <AlertCircle size={13} aria-hidden="true" />
+                  <span>未在服务端发现任何数据集。</span>
+                </div>
+              )}
+              {datasets.length > 0 && (
+                <div className="dataset-cards" role="group" aria-label="选择数据集">
+                  {datasets.map(ds => {
+                    const invalid = !ds.valid;
+                    const active = selectedDataset?.id === ds.id;
+                    return (
+                      <button
+                        key={ds.id}
+                        type="button"
+                        className={"agent-option dataset-option" + (invalid ? " unconfigured" : "")}
+                        aria-pressed={active}
+                        disabled={busy}
+                        onClick={() => changeDataset(ds.id)}
+                      >
+                        <div className="target-body">
+                          <div className="target-head">
+                            <strong>{ds.title}</strong>
+                            {ds.title !== ds.id && <code className="target-id">{ds.id}</code>}
+                            <div className="target-badges">
+                              {ds.is_default && <span className="badge active">默认</span>}
+                              <span className="target-kind">
+                                {ds.valid ? `${integer(ds.case_count)} 条` : "校验失败"}
+                              </span>
+                            </div>
+                          </div>
+                          {ds.description && <span className="target-desc">{ds.description}</span>}
+                        </div>
+                        {active && <Check size={15} />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              {datasetsResource.data && datasetId && !selectedDataset && datasets.length > 0 && (
+                <div className="target-hint" role="status">
+                  <AlertCircle size={13} aria-hidden="true" />
+                  <span>未找到预设数据集「{datasetId}」，请从列表重新选择。</span>
+                </div>
+              )}
+              {selectedDataset && !selectedDataset.valid && (
+                <div className="target-hint" role="status">
+                  <AlertCircle size={13} aria-hidden="true" />
+                  <span>数据集不可用：{selectedDataset.error || "校验失败，请检查数据集文件。"}</span>
+                </div>
+              )}
+            </div>
+
+            <details
+              className="advanced-box subset-box"
+              open={subsetOpen}
+              onToggle={ev => setSubsetOpen(ev.currentTarget.open)}
+            >
+              <summary>{subsetSummary}</summary>
+              <div className="subset-body">
+                {detailResource.error && (
+                  <ErrorPanel
+                    message={"读取数据集明细失败：" + detailResource.error}
+                    retry={detailResource.retry}
+                  />
+                )}
+                {detailResource.loading && !detail && selectedDataset?.valid && (
+                  <small className="muted">正在加载筛选维度与用例列表…</small>
+                )}
+                {detail && (
+                  <>
+                    {hasSubsetFilters && (
+                      <div className="subset-header">
+                        <span className="count">已匹配 {integer(matchedCount)} / {integer(totalCount)} 条</span>
+                        <button
+                          type="button"
+                          className="btn ghost subset-clear"
+                          onClick={clearSubsetFilters}
+                          disabled={busy}
+                        >
+                          清空筛选
+                        </button>
+                      </div>
+                    )}
+
+                    {detail.categories.length > 0 && (
+                      <div className="subset-group">
+                        <span className="subset-group-label">分类</span>
+                        <div className="chip-row" role="group" aria-label="按分类筛选">
+                          {detail.categories.map(cat => (
+                            <button
+                              key={cat}
+                              type="button"
+                              className="chip"
+                              aria-pressed={categories.includes(cat)}
+                              disabled={busy}
+                              onClick={() => setCategories(prev => toggleItem(prev, cat))}
+                            >
+                              {cat}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {detail.personas.length > 0 && (
+                      <div className="subset-group">
+                        <span className="subset-group-label">用户画像</span>
+                        <div className="chip-row" role="group" aria-label="按用户画像筛选">
+                          {detail.personas.map(persona => (
+                            <button
+                              key={persona}
+                              type="button"
+                              className="chip"
+                              aria-pressed={personas.includes(persona)}
+                              disabled={busy}
+                              onClick={() => setPersonas(prev => toggleItem(prev, persona))}
+                            >
+                              {personaLabels[persona] ?? persona}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {detail.tags.length > 0 && (
+                      <div className="subset-group">
+                        <span className="subset-group-label">标签</span>
+                        <div className="chip-row" role="group" aria-label="按标签筛选">
+                          {detail.tags.map(tag => (
+                            <button
+                              key={tag}
+                              type="button"
+                              className="chip"
+                              aria-pressed={tags.includes(tag)}
+                              disabled={busy}
+                              onClick={() => setTags(prev => toggleItem(prev, tag))}
+                            >
+                              {tag}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {detail.cases.length > 0 && (
+                      <div className="subset-group">
+                        <span className="subset-group-label">指定用例（可选，{integer(caseIds.length)} 已选）</span>
+                        <div className="subset-case-list" role="group" aria-label="按用例 ID 筛选">
+                          {detail.cases.map(item => (
+                            <label key={item.id} className="subset-case-item">
+                              <input
+                                type="checkbox"
+                                checked={caseIds.includes(item.id)}
+                                disabled={busy}
+                                onChange={() => setCaseIds(prev => toggleItem(prev, item.id))}
+                              />
+                              <span className="subset-case-title">{item.title}</span>
+                              <code className="target-id">{item.id}</code>
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {matchedCount === 0 && (
+                      <div className="target-hint subset-warning" role="status">
+                        <AlertCircle size={13} aria-hidden="true" />
+                        <span>当前筛选条件未匹配任何用例，请调整后再运行。</span>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            </details>
 
             <label className="form-field">
               <span>版本名称</span>
@@ -477,7 +776,7 @@ export function NewRunDrawer({ onClose, onCreated }: { onClose: () => void; onCr
 
           <div className="drawer-foot">
             <button className="btn quiet" type="button" onClick={onClose} disabled={busy}>取消</button>
-            <button className="btn primary" type="submit" disabled={busy || targetsError || selectedUnconfigured}>
+            <button className="btn primary" type="submit" disabled={submitDisabled}>
               {busy ? <LoaderCircle size={15} className="spinner" /> : <Play size={14} />}
               {busy ? "创建中…" : "开始评测"}
             </button>

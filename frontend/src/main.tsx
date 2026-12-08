@@ -1,13 +1,14 @@
 import { StrictMode, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  Activity, ArrowRight, ChevronRight, GitCompareArrows,
+  Activity, ArrowRight, ChevronRight, Database, GitCompareArrows,
   LayoutDashboard, Layers3, Menu, Moon, Plus, RefreshCw, Sun, X,
 } from "lucide-react";
-import { hasActive, isActive, runHref, useResource, useRoute, type RunSummary } from "./api";
+import { hasActive, isActive, runHref, useResource, useRoute, type RunPreset, type RunSummary } from "./api";
 import { percent, shortId } from "./format";
 import { ComparePage } from "./pages/Comparison";
 import { Dashboard } from "./pages/Dashboard";
+import { DatasetsPage } from "./pages/Datasets";
 import { RunPage, RunsPage } from "./pages/Runs";
 import { TraceReplay } from "./pages/TraceReplay";
 import { useTheme } from "./theme";
@@ -17,6 +18,7 @@ import "./styles.css";
 const navigation = [
   { href: "#/", segment: "", label: "评测概览", icon: LayoutDashboard },
   { href: "#/runs", segment: "runs", label: "运行记录", icon: Layers3 },
+  { href: "#/datasets", segment: "datasets", label: "数据集", icon: Database },
   { href: "#/compare", segment: "compare", label: "版本对比", icon: GitCompareArrows },
 ];
 
@@ -31,6 +33,7 @@ function App() {
   const route = useRoute();
   const { theme, toggle: toggleTheme } = useTheme();
   const [creating, setCreating] = useState(false);
+  const [runPreset, setRunPreset] = useState<RunPreset | undefined>(undefined);
   const [menuOpen, setMenuOpen] = useState(false);
   const [revision, setRevision] = useState(0);
   const runs = useResource<RunSummary[]>("/runs", hasActive, revision);
@@ -38,9 +41,13 @@ function App() {
   const [section, runId, nested, caseId] = route.parts;
   const trace = section === "runs" && nested === "cases" && Boolean(caseId) && route.parts.length === 4;
   const detail = section === "runs" && Boolean(runId) && route.parts.length === 2;
+  const datasetsRoute = section === "datasets" && route.parts.length <= 2;
+  const datasetId = section === "datasets" ? route.parts[1] : undefined;
   const collection = (!section || section === "runs" || section === "compare") && route.parts.length <= 1;
 
-  const openCreate = () => { setMenuOpen(false); setCreating(true); };
+  const openCreate = () => { setRunPreset(undefined); setMenuOpen(false); setCreating(true); };
+  const openCreateWithPreset = (preset: RunPreset) => { setRunPreset(preset); setMenuOpen(false); setCreating(true); };
+  const closeCreate = () => { setCreating(false); setRunPreset(undefined); };
   const previousPath = useRef(route.pathname);
 
   useEffect(() => {
@@ -54,9 +61,11 @@ function App() {
       ? "用例轨迹"
       : detail
         ? "运行详情"
-        : navigation.find(item => item.segment === (section || ""))?.label ?? "页面不存在";
+        : datasetsRoute && datasetId
+          ? `数据集 · ${datasetId}`
+          : navigation.find(item => item.segment === (section || ""))?.label ?? "页面不存在";
     document.title = view + " · Eval Harness";
-  }, [route.pathname, trace, detail, section]);
+  }, [route.pathname, trace, detail, datasetsRoute, datasetId, section]);
 
   useEffect(() => {
     function onKeyDown(ev: KeyboardEvent) {
@@ -67,6 +76,7 @@ function App() {
       }
       if (ev.key === "n" || ev.key === "N") {
         ev.preventDefault();
+        setRunPreset(undefined);
         setCreating(true);
       }
     }
@@ -76,6 +86,7 @@ function App() {
 
   function created(run: RunSummary) {
     setCreating(false);
+    setRunPreset(undefined);
     setRevision(value => value + 1);
     window.location.hash = runHref(run.id);
   }
@@ -194,6 +205,12 @@ function App() {
                   <ChevronRight size={13} />
                   <strong>{activeRun?.version ?? shortId(runId)}</strong>
                 </>
+              ) : datasetsRoute && datasetId ? (
+                <>
+                  <a href="#/datasets">数据集</a>
+                  <ChevronRight size={13} />
+                  <strong className="mono">{datasetId}</strong>
+                </>
               ) : (
                 <strong>{navigation.find(item => item.segment === (section || ""))?.label ?? "页面不存在"}</strong>
               )}
@@ -219,9 +236,10 @@ function App() {
           )}
           {detail && <RunPage key={runId} id={runId} runs={items} issuesOnly={route.query.get("status") === "issues"} />}
           {trace && <TraceReplay key={runId + "/" + caseId} id={runId} caseId={caseId} query={route.query} drawerOpen={creating} />}
-          {!collection && !detail && !trace && (
+          {datasetsRoute && <DatasetsPage selectedId={datasetId} onStartWithPreset={openCreateWithPreset} />}
+          {!collection && !detail && !trace && !datasetsRoute && (
             <section className="panel">
-              <Empty title="页面不存在" description="可以从侧边栏进入概览、运行记录或版本对比。">
+              <Empty title="页面不存在" description="可以从侧边栏进入概览、运行记录、数据集或版本对比。">
                 <a className="btn quiet" href="#/">返回概览<ArrowRight size={14} /></a>
               </Empty>
             </section>
@@ -229,7 +247,7 @@ function App() {
         </main>
       </div>
 
-      {creating && <NewRunDrawer onClose={() => setCreating(false)} onCreated={created} />}
+      {creating && <NewRunDrawer onClose={closeCreate} onCreated={created} initialPreset={runPreset} />}
     </div>
   );
 }

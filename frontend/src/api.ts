@@ -4,7 +4,49 @@ export type RunStatus = "queued" | "running" | "completed" | "failed";
 export type CaseStatus = "passed" | "failed" | "error" | "timeout";
 export type Agent = string;
 export type TargetKind = "builtin" | "python" | "http" | "openai_chat";
+export type Persona = "normal" | "ambiguous" | "boundary";
 export type Json = null | string | number | boolean | Json[] | { [key: string]: Json };
+
+export interface DatasetCasePreview {
+  id: string;
+  title: string;
+  category: string;
+  persona: Persona;
+  tags: string[];
+  turns: string[];
+  expected_tools: string[];
+  has_output_schema: boolean;
+  has_answer_pattern: boolean;
+  per_turn_count: number;
+  rubric_keys: string[];
+  reference: string;
+}
+
+export interface DatasetSummary {
+  id: string;
+  title: string;
+  description: string;
+  is_default: boolean;
+  valid: boolean;
+  error: string | null;
+  case_count: number;
+  categories: string[];
+  tags: string[];
+  personas: Persona[];
+  sha256: string | null;
+}
+
+export interface DatasetDetail extends DatasetSummary {
+  cases: DatasetCasePreview[];
+}
+
+export interface RunPreset {
+  dataset?: string;
+  categories?: string[];
+  tags?: string[];
+  personas?: Persona[];
+  case_ids?: string[];
+}
 
 export interface TargetSummary {
   id: string;
@@ -42,6 +84,8 @@ export interface RunSummary {
   finished_cases: number;
   min_pass_rate: number;
   dataset_sha256: string;
+  dataset?: string | null;
+  is_subset?: boolean;
   metrics: RunMetrics | null;
   error: string | null;
 }
@@ -67,6 +111,11 @@ export interface RunOptions {
   retries: number;
   min_pass_rate: number;
   judge: "off" | "llm";
+  dataset?: string | null;
+  categories?: string[];
+  tags?: string[];
+  personas?: Persona[];
+  case_ids?: string[];
 }
 
 export interface Run extends RunSummary {
@@ -110,6 +159,11 @@ export interface RunForm {
   concurrency?: number;
   timeout_s?: number;
   retries?: number;
+  dataset?: string | null;
+  categories?: string[];
+  tags?: string[];
+  personas?: Persona[];
+  case_ids?: string[];
 }
 
 export async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -177,6 +231,8 @@ export function useResource<T>(path: string | null, pollWhen?: (data: T) => bool
 
 export const apiRun = (id: string) => "/runs/" + encodeURIComponent(id);
 export const apiCase = (runId: string, caseId: string) => apiRun(runId) + "/cases/" + encodeURIComponent(caseId);
+export const apiDataset = (id: string) => "/datasets/" + encodeURIComponent(id);
+export const datasetHref = (id: string) => "#/datasets/" + encodeURIComponent(id);
 export const runHref = (id: string) => "#" + apiRun(id);
 export const issuesHref = (id: string) => runHref(id) + "?status=issues";
 export const caseHref = (runId: string, caseId: string) => "#" + apiCase(runId, caseId);
