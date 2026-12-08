@@ -8,21 +8,30 @@ from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Query
 
-from backend.app.core.adapters import configured_factory
+from backend.app.core.adapters import TargetConfigError, TargetNotFoundError, load_registry
 from backend.app.core.dataset import DEFAULT_DATASET, read_dataset
 from backend.app.core.metrics import summarize, token_prices
 from backend.app.core.runner import Runner
 from backend.app.db.database import LEASE_SECONDS, Database
-from backend.app.models.trace import CaseResult, Comparison, GoldenCase, Run, RunOptions, RunSummary
+from backend.app.models.trace import (
+    CaseResult,
+    Comparison,
+    GoldenCase,
+    Run,
+    RunOptions,
+    RunSummary,
+    TargetSummary,
+)
 
 logger = logging.getLogger(__name__)
 
 
 class Jobs:
-    def __init__(self, db: Database, dataset: Path, limit: int):
+    def __init__(self, db: Database, dataset: Path, limit: int, targets_path: Path | str | None = None):
         self.db = db
         self.dataset = dataset
         self.limit = limit
+        self.targets_path = targets_path
         self.owner = str(uuid4())
         self.tasks: dict[str, asyncio.Task] = {}
         self.admission = asyncio.Lock()
@@ -33,8 +42,12 @@ class Jobs:
             if len(self.tasks) >= self.limit:
                 raise HTTPException(429, "All evaluation slots are in use.", headers={"Retry-After": "2"})
             try:
-                factory = configured_factory() if options.agent == "custom" else None
-            except ValueError as exc:
+                factory = await asyncio.to_thread(
+                    lambda: load_registry(self.targets_path).resolve_factory(options.agent)
+                )
+            except TargetConfigError as exc:
+                raise HTTPException(503, str(exc)) from exc
+            except (TargetNotFoundError, ValueError) as exc:
                 raise HTTPException(422, str(exc)) from exc
             try:
                 cases, digest = await asyncio.to_thread(read_dataset, self.dataset)
@@ -87,7 +100,12 @@ class Jobs:
         await self.db.fail(self.owner, "Evaluation interrupted during shutdown.")
 
 
-def create_app(*, database_url: str | None = None, dataset_path: Path | str | None = None) -> FastAPI:
+def create_app(
+    *,
+    database_url: str | None = None,
+    dataset_path: Path | str | None = None,
+    targets_path: Path | str | None = None,
+) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         db = Database(database_url or os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./data/harness.sqlite3"))
@@ -95,7 +113,12 @@ def create_app(*, database_url: str | None = None, dataset_path: Path | str | No
             limit = int(os.getenv("HARNESS_MAX_ACTIVE_RUNS", "4"))
             if not 1 <= limit <= 64:
                 raise ValueError("HARNESS_MAX_ACTIVE_RUNS must be between 1 and 64")
-            jobs = Jobs(db, Path(dataset_path or os.getenv("HARNESS_DATASET") or DEFAULT_DATASET), limit)
+            jobs = Jobs(
+                db,
+                Path(dataset_path or os.getenv("HARNESS_DATASET") or DEFAULT_DATASET),
+                limit,
+                targets_path=targets_path,
+            )
             await db.initialize()
             await db.maintain_leases(jobs.owner)
             app.state.jobs = jobs
@@ -116,6 +139,15 @@ def create_app(*, database_url: str | None = None, dataset_path: Path | str | No
     async def health() -> dict[str, str]:
         await app.state.jobs.db.ping()
         return {"status": "ok"}
+
+    @app.get("/api/targets", response_model=list[TargetSummary])
+    async def list_targets() -> list[TargetSummary]:
+        try:
+            return await asyncio.to_thread(
+                lambda: load_registry(app.state.jobs.targets_path).list_summaries()
+            )
+        except TargetConfigError as exc:
+            raise HTTPException(503, str(exc)) from exc
 
     @app.post("/api/runs", status_code=202, response_model=RunSummary)
     async def start_run(options: RunOptions) -> RunSummary:
