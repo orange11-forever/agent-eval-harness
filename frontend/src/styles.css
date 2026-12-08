@@ -1882,11 +1882,14 @@ td small {
 .agent-cards {
   display: grid;
   gap: 6px;
+  max-height: 280px;
+  overflow-y: auto;
+  padding-right: 2px;
 }
 
 .agent-option {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
   padding: 9px 11px;
@@ -1907,16 +1910,100 @@ td small {
   background: var(--surface-subtle);
 }
 
-.agent-option strong {
-  display: block;
-  font-size: 12.5px;
-  font-family: var(--font-mono);
+.agent-option.unconfigured {
+  border-style: dashed;
+  border-color: var(--warn-border);
 }
 
-.agent-option span {
+.agent-option.unconfigured[aria-pressed="true"] {
+  border-style: solid;
+  border-color: var(--warn);
+}
+
+.target-body {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.target-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.agent-option strong {
+  display: inline-block;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  color: var(--text);
+}
+
+.target-id {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}
+
+.target-badges {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.target-kind,
+.target-model {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.target-kind {
+  font-weight: 500;
+  color: var(--neutral);
+  background: var(--neutral-bg);
+  border: 1px solid var(--neutral-border);
+}
+
+.target-model {
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+
+.target-desc {
   display: block;
   font-size: 11.5px;
   color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.target-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 2px;
+  padding: 3px 7px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--warn);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  width: fit-content;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .switch-row {

@@ -39,7 +39,7 @@
 - **中性浅/深双主题**：极简 Zinc 色板与 232px 左侧边栏布局，支持一键切换浅色/炭黑深色模式并持久化。
 - **高效概览与版本对比**：KPI 指标栏、双主题趋势折线图、四维度水平进度条（对比页支持基线/候选双条与百分点 Delta）。
 - **DevTools 级轨迹回放**：左侧瀑布流耗时比例条（支持键盘 `↑`/`↓` 步进与空格播放），右侧 Inspector 与最终输出支持 JSON 语法高亮与一键复制。
-- **灵活新建评测抽屉**：快捷键 `N` 呼出右侧抽屉，支持选择 `demo` / `demo-regression` / `custom` 以及配置并发度、超时、重试和 LLM 裁判。
+- **灵活新建评测抽屉**：快捷键 `N` 呼出右侧抽屉，动态加载 `GET /api/targets` 注册目标（内置、Python、HTTP、OpenAI 兼容），未就绪目标展示配置提示并禁用提交，支持配置并发度、超时、重试和 LLM 裁判。
 
 ## 本地启动
 
@@ -92,6 +92,7 @@ python -m pytest tests/test_golden.py --eval-dataset=datasets/golden_cases.jsonl
 
 | 方法与路径 | 用途 |
 | --- | --- |
+| `GET /api/targets` | 返回内置与 `HARNESS_TARGETS_FILE` 注册的评测目标摘要（类型、模型与就绪状态，不泄露密钥或 URL）。 |
 | `POST /api/runs` | 提交配置并返回 HTTP 202 与运行 ID。 |
 | `GET /api/runs?limit=50` | 按时间倒序返回摘要，支持 1–500 条。 |
 | `GET /api/runs/{id}` | 查看运行状态、参数、进度、指标与用例目录。 |
@@ -116,7 +117,21 @@ Token 用量累计被测 Agent 在所有尝试中报告的输入与输出，Demo
 
 ## 接入业务 Agent 与模型裁判
 
-业务适配器提供无参工厂，每次调用创建一个新会话。会话实现 `async respond(self, message: str)` 并返回可序列化的 JSON 值。同一用例的多轮消息共用会话，重试会创建新会话。`@trace_tool(actor="ticket-desk")` 可包装同步或异步工具；已有 SDK 回调可以调用 `record_tool`、`record_decision` 和 `record_usage`。Trace 展示适配器显式提供的公开决策摘要、工具入出参和参与者。
+推荐通过配置文件一次注册多个被测目标（可参考仓库根目录的 [targets.example.json](targets.example.json)），并通过环境变量 `HARNESS_TARGETS_FILE` 指向该 JSON 文件；API 会在 `GET /api/targets` 和 `POST /api/runs` 时按需热加载，修改配置后无需重启服务即可生效（若显式设置的配置文件缺失或格式错误，API 返回 HTTP `503`；目标不存在或缺少环境变量则返回 HTTP `422`）。工作台的新建评测抽屉会自动展示所有已注册目标及就绪状态，未配置环境变量的目标会显示提示并禁用提交。
+
+```powershell
+Copy-Item targets.example.json targets.json
+$env:HARNESS_TARGETS_FILE = 'targets.json'
+python -m pytest tests/test_golden.py --eval-targets=targets.json --eval-agent=local-python --eval-version=local-v1 --min-pass-rate=0.85
+```
+
+`targets.json` 支持三种适配器类型（内置保留 ID `demo` 与 `demo-regression` 不可被覆盖）：
+
+1. **`python`（进程内工厂）**：指定 `factory`（`module.path:callable`）与可选的 `kwargs`。工厂每次调用返回一个新会话对象，实现 `async respond(self, message: str)` 并返回可序列化的 JSON 值；同一用例的多轮消息共用会话，重试会创建新会话。`@trace_tool(actor="ticket-desk")` 可包装同步或异步工具；已有 SDK 回调可以调用 `record_tool`、`record_decision` 和 `record_usage`。Trace 展示适配器显式提供的公开决策摘要、工具入出参和参与者。
+2. **`http`（远程 HTTP 协议）**：向配置的 `url` 发送 `POST` JSON 请求，请求体为 `{"evaluation_id": "...", "session_id": "...", "turn": 1, "message": "..."}`（当 `evaluation_id` 存在时附带请求头 `X-Idempotency-Key: <evaluation_id>:<turn>`），响应返回 JSON `{"output": ..., "decisions": [...], "tool_calls": [...], "usage": {"input_tokens": ..., "output_tokens": ..., "source": ...}}`。`headers` 中可使用 `"env:VAR"` 引用环境变量，解析后的密钥与内网地址不会进入 Trace 或 `/api/targets` 摘要。
+3. **`openai_chat`（OpenAI 兼容模型）**：配置 `base_url`、`model`、`api_key_env`、`system_prompt`、`temperature`、`max_tokens`、`max_tool_rounds` 与 `response_format`（`text` 或 `json_object`），请求 `<base_url>/chat/completions`。将 `toolset` 设为 `"support_demo"` 可直接挂载内置工单工具集评测开放模型，也可填入 `module:factory` 返回自定义 `ToolSpec` 列表；模型推理内容与 API Key 会自动脱敏，不进入 Trace。
+
+框架同时保留单一环境变量 `HARNESS_AGENT_FACTORY` 的向后兼容方式（若未在 `targets.json` 中显式覆盖 `custom`，该入口继续可用）：
 
 ```powershell
 $env:HARNESS_AGENT_FACTORY = 'backend.app.demo_agent:DemoAgent'
@@ -135,4 +150,4 @@ docker compose up --build
 
 看板位于 `http://127.0.0.1:8080`。Compose 默认启动 PostgreSQL 16 并使用 `pgdata` 卷。数据库连接可通过 `DATABASE_URL` 配置，例如 `postgresql+asyncpg://user:password@host/dbname`。示例端口绑定回环地址，Compose 凭据用于本机开发；接入团队环境时，通过认证代理限制任务触发和 Trace 读取，并配置数据库凭据、备份及留存期限。
 
-Compose 会将 `HARNESS_AGENT_FACTORY`、`HARNESS_DATASET` 和 `HARNESS_MAX_ACTIVE_RUNS` 传给 API。对于镜像外的业务模块和数据集，可在 Compose 覆盖文件的 `api.volumes` 中将其只读挂载到 `/app`，工厂名和数据集路径按容器内的位置填写。
+Compose 会将 `HARNESS_AGENT_FACTORY`、`HARNESS_TARGETS_FILE`、`HARNESS_DATASET` 和 `HARNESS_MAX_ACTIVE_RUNS` 传给 API。对于镜像外的业务模块、`targets.json` 和数据集，可在 Compose 覆盖文件的 `api.volumes` 中将其只读挂载到 `/app`，工厂名、目标配置和数据集路径按容器内的位置填写。

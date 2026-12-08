@@ -2,8 +2,19 @@ import { useEffect, useState } from "react";
 
 export type RunStatus = "queued" | "running" | "completed" | "failed";
 export type CaseStatus = "passed" | "failed" | "error" | "timeout";
-export type Agent = "demo" | "demo-regression" | "custom";
+export type Agent = string;
+export type TargetKind = "builtin" | "python" | "http" | "openai_chat";
 export type Json = null | string | number | boolean | Json[] | { [key: string]: Json };
+
+export interface TargetSummary {
+  id: string;
+  kind: TargetKind;
+  title: string;
+  description: string;
+  model: string | null;
+  configured: boolean;
+  status_hint: string;
+}
 
 export interface RunMetrics {
   total_cases: number;
