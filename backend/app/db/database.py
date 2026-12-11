@@ -6,13 +6,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, event, select, update
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, event, func, select, true, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, aliased, mapped_column
 from sqlalchemy.pool import StaticPool
 
-from backend.app.models.trace import CaseResult, CaseSummary, Run, RunMetrics, RunOptions, RunSummary
+from backend.app.models.trace import (
+    CaseResult, CaseSummary, Run, RunHistoryPage, RunHistoryStatus, RunMetrics, RunOptions, RunSummary,
+)
 
 LEASE_SECONDS = 90
 
@@ -137,7 +139,8 @@ class Database:
                 raise RuntimeError("run is no longer active")
             existing = await session.get(CaseRow, (run_id, result.case_id))
             if existing is not None:
-                if (existing.summary, existing.detail) != (data, detail):
+                # Historical traces may omit optional fields now present in serialized results.
+                if CaseResult.model_validate(existing.summary | existing.detail) != result:
                     raise ValueError("conflicting result for the same case")
                 return
             session.add(CaseRow(run_id=run_id, case_id=result.case_id, ordinal=ordinal, summary=data, detail=detail))
@@ -174,6 +177,41 @@ class Database:
         async with self._access, self.sessions() as session:
             rows = await session.scalars(select(RunRow).order_by(RunRow.created_at.desc(), RunRow.id).limit(limit))
             return [summary(row) for row in rows]
+
+    async def run_history(
+        self, *, limit: int, offset: int, query: str, status: RunHistoryStatus | None,
+    ) -> RunHistoryPage:
+        filters = []
+        if status == "active":
+            filters.append(RunRow.status.in_(("queued", "running")))
+        elif status is not None:
+            filters.append(RunRow.status == status)
+        ordered = select(RunRow).where(*filters).order_by(RunRow.created_at.desc(), RunRow.id)
+        if term := query.strip().lower():
+            # Decode the original JSON in Python: SQL text extraction can reject or truncate NUL,
+            # and database collation can change Unicode case matching.
+            matches = 0
+            items: list[RunSummary] = []
+            async with self._access, self.sessions() as session:
+                stream = await session.stream_scalars(ordered.execution_options(yield_per=128))
+                async for row in stream:
+                    options = row.options
+                    fields = (row.id, options["version"], options["agent"], options.get("dataset") or "")
+                    if any(term in field.lower() for field in fields):
+                        if offset <= matches < offset + limit:
+                            items.append(summary(row))
+                        matches += 1
+            return RunHistoryPage(total=matches, items=items)
+
+        total = select(func.count().label("total")).select_from(RunRow).where(*filters).subquery()
+        page = aliased(RunRow, ordered.offset(offset).limit(limit).subquery())
+        # A single statement keeps the count and rows on the same snapshot, including an empty last page.
+        statement = select(total.c.total, page).select_from(total).outerjoin(page, true()).order_by(
+            page.created_at.desc(), page.id
+        )
+        async with self._access, self.sessions() as session:
+            rows = (await session.execute(statement)).all()
+            return RunHistoryPage(total=rows[0][0], items=[summary(row) for _, row in rows if row is not None])
 
     async def get_summary(self, run_id: str) -> RunSummary | None:
         async with self._access, self.sessions() as session:

@@ -45,7 +45,8 @@ function trendValues(run: Measured, type: TrendType) {
   return [metrics.input_tokens, metrics.output_tokens];
 }
 
-function trendFormat(value: number, type: TrendType) {
+function trendFormat(value: number | null, type: TrendType) {
+  if (value == null) return "—";
   if (type === "pass") return percent(value / 100);
   return type === "latency" ? duration(value) : integer(value);
 }
@@ -86,7 +87,7 @@ export function TrendChart({ runs }: { runs: Measured[] }) {
         borderWidth: 1,
         textStyle: { color: tooltipText, fontSize: 12 },
         axisPointer: { type: "line", lineStyle: { color: splitColor, width: 1 } },
-        valueFormatter: (value: number) => trendFormat(value, type),
+        valueFormatter: (value: number | null) => trendFormat(value, type),
       },
       xAxis: {
         type: "category",

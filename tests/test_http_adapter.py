@@ -151,18 +151,71 @@ def test_http_adapter_timeout_transient_and_oversized_errors():
         asyncio.run(missing_output.respond("hi"))
 
 
-def test_http_adapter_omits_idempotency_header_outside_evaluation():
-    seen_headers = []
+def test_http_retry_reuses_idempotent_remote_conversation():
+    sessions = {}
+    cached = {}
+    seen_turns = []
+    failed_second_turn = False
 
     def handler(request: httpx.Request) -> httpx.Response:
-        seen_headers.append(dict(request.headers))
+        nonlocal failed_second_turn
+        body = json.loads(request.content)
+        session_id = body["session_id"]
+        turn = body["turn"]
+        key = request.headers["x-idempotency-key"]
+        seen_turns.append(turn)
+        assert key == f"{body['evaluation_id']}:{turn}"
+        if key in cached:
+            original_body, response = cached[key]
+            if body != original_body:
+                return httpx.Response(409)
+            return httpx.Response(200, json=response)
+
+        if turn == 1:
+            sessions[session_id] = body["message"]
+            response = {"output": "Continue"}
+        else:
+            if not failed_second_turn:
+                failed_second_turn = True
+                return httpx.Response(503)
+            if session_id not in sessions:
+                return httpx.Response(409)
+            response = {"output": f"{sessions[session_id]} {body['message']}"}
+        cached[key] = body, response
+        return httpx.Response(200, json=response)
+
+    config = HttpTargetConfig(url="https://agent.local/turn")
+    factory = build_http_factory(config, transport=httpx.MockTransport(handler))
+    case = GoldenCase(
+        id="stateful-retry", title="Stateful retry", category="http",
+        turns=["remember context", "continue"], expected={"answer_pattern": "remember context continue"},
+    )
+    runner = Runner(RunOptions(agent="http-test", retries=1), agent_factory=factory)
+    result = asyncio.run(runner.run_case(case))
+
+    assert result.status == "passed", result.error
+    assert result.attempts == 2
+    assert result.output == "remember context continue"
+    assert seen_turns == [1, 2, 1, 2]
+    assert len(sessions) == 1
+
+
+def test_http_adapter_omits_idempotency_header_outside_evaluation():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((json.loads(request.content), request.headers))
         return httpx.Response(200, json={"output": "ok"})
 
     cfg = HttpTargetConfig(url="https://agent.local/turn")
-    session = build_http_factory(cfg, transport=httpx.MockTransport(handler))()
-    reply = asyncio.run(session.respond("hello"))
-    assert reply == "ok"
-    assert "x-idempotency-key" not in seen_headers[0]
+    factory = build_http_factory(cfg, transport=httpx.MockTransport(handler))
+    first, second = factory(), factory()
+    assert asyncio.run(first.respond("hello")) == "ok"
+    assert asyncio.run(first.respond("again")) == "ok"
+    assert asyncio.run(second.respond("hello")) == "ok"
+    assert seen[0][0]["session_id"] == seen[1][0]["session_id"] != seen[2][0]["session_id"]
+    assert [body["turn"] for body, _ in seen] == [1, 2, 1]
+    assert all(body["evaluation_id"] is None and "x-idempotency-key" not in headers for body, headers in seen)
 
 
 def test_http_adapter_redacts_secrets_in_tool_arguments_and_errors(monkeypatch):

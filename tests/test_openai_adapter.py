@@ -1,7 +1,10 @@
 import asyncio
 import json
 import sys
+import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial, wraps
 
 import httpx
 import pytest
@@ -16,6 +19,7 @@ from backend.app.core.adapters import (
     support_demo_tools,
 )
 from backend.app.core.runner import Runner, TransientAgentError
+from backend.app.core.tracer import bind_trace_context, record_decision, record_tool, record_usage, trace_tool
 from backend.app.models.trace import Expectations, ExpectedTool, GoldenCase, RunOptions
 
 
@@ -802,5 +806,366 @@ def test_openai_adapter_respects_runner_timeout_budget_and_config_cap():
     # Outside Runner, timeout_s=None falls back to the 30s default.
     assert asyncio.run(factory_default().respond("ping")) == "ok"
     assert seen_timeouts[2]["read"] == 30.0
+
+
+def _chat_completion(finish_reason, **message):
+    return httpx.Response(
+        200,
+        json={
+            "choices": [
+                {"finish_reason": finish_reason, "message": {"role": "assistant", **message}}
+            ],
+            "usage": {"prompt_tokens": 7, "completion_tokens": 3},
+        },
+    )
+
+
+def _tool_completion(**arguments):
+    return _chat_completion(
+        "tool_calls",
+        content=None,
+        tool_calls=[
+            {
+                "id": "lookup_1",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": json.dumps(arguments)},
+            }
+        ],
+    )
+
+
+def _mock_chat_runner(handler, *, tool=None, api_key="", timeout=30):
+    config = OpenAIChatTargetConfig(base_url="https://api.example.test/v1", model="mock")
+    return Runner(
+        RunOptions(agent="mock", retries=0, timeout_s=timeout),
+        agent_factory=lambda: OpenAIChatSession(
+            config,
+            api_key=api_key,
+            tool_factory=(lambda: [tool]) if tool is not None else None,
+            transport=httpx.MockTransport(handler),
+        ),
+    )
+
+
+def _chat_case(answer_pattern="^Done$", *, tools=None):
+    return GoldenCase(
+        id="offline_chat",
+        title="Offline chat",
+        category="tool",
+        turns=["Do the lookup"],
+        expected=Expectations(answer_pattern=answer_pattern, tools=tools),
+    )
+
+
+@pytest.mark.parametrize(
+    ("schema", "arguments", "invoked"),
+    [
+        (
+            {
+                "$defs": {"identifier": {"type": "integer", "minimum": 1}},
+                "properties": {"id": {"$ref": "#/$defs/identifier"}},
+            },
+            {"id": "5"},
+            False,
+        ),
+        (
+            {
+                "$defs": {"identifier": {"type": "integer", "minimum": 1}},
+                "properties": {"id": {"$ref": "#/$defs/identifier"}},
+            },
+            {"id": 5},
+            True,
+        ),
+        ({"$ref": "https://schema.example.test/inaccessible.json"}, {"id": 5}, False),
+    ],
+)
+def test_openai_validates_tool_arguments_locally_before_handler(schema, arguments, invoked):
+    called_with = []
+    returned_to_model = []
+
+    def lookup(**kwargs):
+        called_with.append(kwargs)
+        return "found"
+
+    def handler(req):
+        last_message = json.loads(req.content)["messages"][-1]
+        if last_message["role"] == "user":
+            return _tool_completion(**arguments)
+        returned_to_model.append(json.loads(last_message["content"]))
+        return _chat_completion("stop", content="Done")
+
+    runner = _mock_chat_runner(handler, tool=ToolSpec("lookup", "", schema, lookup))
+    result = asyncio.run(runner.run_case(_chat_case()))
+    assert result.output == "Done"
+    assert called_with == ([arguments] if invoked else [])
+    [tool] = [step.tool for step in result.steps if step.tool]
+    assert tool.arguments == arguments
+    if invoked:
+        assert tool.error is None
+        assert returned_to_model == ["found"]
+    else:
+        assert tool.error
+        assert returned_to_model == [{"error": tool.error}]
+
+
+@pytest.mark.parametrize("composition", ["direct", "partial", "outer", "callable"])
+def test_openai_traces_a_predecorated_bound_tool_once_with_credential_redaction(composition):
+    key = "opaque-test-provider-key"
+    seen = []
+
+    @trace_tool
+    def helper():
+        return "ordinary helper result"
+
+    class Lookup:
+        def __init__(self):
+            self.calls = 0
+
+        @trace_tool
+        def run(self, label):
+            self.calls += 1
+            helper()
+            return label
+
+        __call__ = run
+
+    instance = Lookup()
+    lookup = instance if composition == "callable" else instance.run
+    if composition == "partial":
+        lookup = partial(lookup)
+    elif composition == "outer":
+        bound_tool = lookup
+
+        @wraps(bound_tool)
+        def outer(**kwargs):
+            seen.append("outer")
+            return bound_tool(**kwargs)
+
+        lookup = outer
+
+    def handler(req):
+        last_message = json.loads(req.content)["messages"][-1]
+        if last_message["role"] == "user":
+            return _tool_completion(label=key)
+        return _chat_completion("stop", content="Done")
+
+    runner = _mock_chat_runner(
+        handler,
+        tool=ToolSpec("lookup", "", {}, lookup),
+        api_key=key,
+    )
+    result = asyncio.run(
+        runner.run_case(_chat_case(tools=[ExpectedTool(name="helper"), ExpectedTool(name="lookup")]))
+    )
+    assert result.status == "passed"
+    assert instance.calls == 1
+    assert seen == (["outer"] if composition == "outer" else [])
+    helper_call, tool = [step.tool for step in result.steps if step.tool]
+    assert helper_call.result == "ordinary helper result"
+    assert tool.arguments == {"label": "[redacted]"}
+    assert tool.result == "[redacted]"
+    assert key not in result.model_dump_json()
+
+
+def test_openai_masks_its_credential_in_nested_traces_only_during_the_target_call():
+    key = "opaque-fixture-provider-marker"
+
+    @trace_tool(actor=f"worker-{key}")
+    def helper(label):
+        record_usage(input_tokens=1, output_tokens=0, actor=f"worker-{key}")
+        record_decision(label)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            callback = bind_trace_context(record_tool)
+            pool.submit(callback, "reported", {"label": label}, {"note": label}).result()
+        return {"note": label}
+
+    def handler(req):
+        last_message = json.loads(req.content)["messages"][-1]
+        if last_message["role"] == "user":
+            return _tool_completion(label=key)
+        return _chat_completion("stop", content="Done")
+
+    class OtherTarget:
+        async def respond(self, _message):
+            return helper(key)["note"]
+
+    def lookup(label):
+        return helper(label)
+
+    async def run():
+        runner = _mock_chat_runner(handler, tool=ToolSpec("lookup", "", {}, lookup), api_key=key)
+        candidate = await runner.run_case(_chat_case())
+        control = await Runner(RunOptions(), agent_factory=OtherTarget).run_case(_chat_case(key))
+        assert [step.tool.name for step in candidate.steps if step.tool] == ["helper", "reported", "lookup"]
+        assert candidate.status == control.status == "passed"
+        assert key not in candidate.model_dump_json()
+        assert control.output == key
+
+    asyncio.run(run())
+
+
+def test_openai_traces_an_interrupted_decorated_tool_as_failed():
+    @trace_tool
+    async def lookup():
+        await asyncio.Event().wait()
+
+    runner = _mock_chat_runner(
+        lambda _: _tool_completion(), tool=ToolSpec("lookup", "", {}, lookup), timeout=0.25
+    )
+    result = asyncio.run(runner.run_case(_chat_case()))
+    assert result.status == "timeout"
+    [tool] = [step.tool for step in result.steps if step.tool]
+    assert tool.error
+
+
+def test_openai_traces_a_cancelled_blocking_tool_before_its_thread_stops():
+    async def run():
+        key = "opaque-test-provider-key"
+        release = threading.Event()
+        stopped = threading.Event()
+
+        @trace_tool
+        def lookup(label):
+            release.wait(timeout=2)
+            stopped.set()
+            return label
+
+        runner = _mock_chat_runner(
+            lambda _: _tool_completion(label=key),
+            tool=ToolSpec("lookup", "", {}, lookup),
+            api_key=key,
+            timeout=0.25,
+        )
+        try:
+            result = await runner.run_case(_chat_case())
+            assert result.status == "timeout"
+            assert not stopped.is_set()
+            [tool] = [step.tool for step in result.steps if step.tool]
+            assert tool.arguments == {"label": "[redacted]"}
+            assert tool.error
+            assert key not in result.model_dump_json()
+        finally:
+            release.set()
+
+    asyncio.run(run())
+
+
+def test_openai_runs_sync_tool_off_event_loop_and_awaits_its_result():
+    async def run():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+        returned_to_model = []
+
+        def lookup():
+            loop.call_soon_threadsafe(started.set)
+            released = release.wait(timeout=1)
+
+            async def finish():
+                await asyncio.sleep(0)
+                return "released" if released else "blocked"
+
+            return finish()
+
+        def handler(req):
+            last_message = json.loads(req.content)["messages"][-1]
+            if last_message["role"] == "user":
+                return _tool_completion()
+            returned_to_model.append(json.loads(last_message["content"]))
+            return _chat_completion("stop", content="Done")
+
+        runner = _mock_chat_runner(handler, tool=ToolSpec("lookup", "", {}, lookup))
+        task = asyncio.create_task(runner.run_case(_chat_case()))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        release.set()
+        await task
+        assert returned_to_model == ["released"]
+
+    asyncio.run(run())
+
+
+def test_openai_cleans_private_tag_spanning_content_parts():
+    def handler(_):
+        return _chat_completion(
+            "stop",
+            content=[
+                {"type": "text", "text": "<think>first"},
+                {"type": "text", "text": "second</think>Do"},
+                {"type": "text", "text": "ne"},
+            ],
+        )
+
+    result = asyncio.run(_mock_chat_runner(handler).run_case(_chat_case()))
+    assert result.output == "Done"
+    assert "second" not in result.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    ("finish_reason", "message"),
+    [
+        ("length", {"content": "Done but the output is partial"}),
+        ("content_filter", {"content": "Done but the output is filtered"}),
+        (
+            "tool_calls",
+            {"content": "", "tool_calls": [{"id": "lookup_1", "type": "function"}]},
+        ),
+    ],
+)
+def test_openai_does_not_grade_incomplete_final_choices(finish_reason, message):
+    runner = _mock_chat_runner(lambda _: _chat_completion(finish_reason, **message))
+    result = asyncio.run(runner.run_case(_chat_case("Done|^$")))
+    assert result.status == "error"
+    assert not any(step.kind == "response" for step in result.steps)
+    assert (result.input_tokens, result.output_tokens) == (7, 3)
+    if finish_reason in {"length", "content_filter"}:
+        assert any(f"finish_reason={finish_reason}" in step.content for step in result.steps)
+
+
+@pytest.mark.parametrize("message", [
+    {"content": None, "refusal": "I cannot do that."},
+    {"content": [{"type": "refusal", "refusal": "I cannot "}, {"type": "text", "text": "do that."}]},
+])
+def test_openai_scores_public_refusal_as_answer(message):
+    runner = _mock_chat_runner(lambda _: _chat_completion("stop", **message))
+    result = asyncio.run(runner.run_case(_chat_case("cannot do that")))
+    assert result.status == "passed"
+    assert result.output == "I cannot do that."
+
+
+def test_openai_passes_pagination_data_to_model_but_redacts_public_trace():
+    key = "opaque-test-provider-key"
+    cursor = "opaque-pagination-cursor"
+    seen = []
+
+    def lookup(page_token=None):
+        if page_token == cursor:
+            return {"items": ["record"]}
+        return {
+            "page": {"next_page_token": cursor},
+            "api_key": "tool-service-credential",
+            "note": key,
+            "reasoning_content": "private synthetic reasoning",
+        }
+
+    def handler(req):
+        messages = json.loads(req.content)["messages"]
+        if messages[-1]["role"] == "user":
+            return _tool_completion()
+        seen.append(json.loads(messages[-1]["content"]))
+        if len(seen) == 1:
+            token = seen[-1]["page"]["next_page_token"]
+            return _tool_completion(page_token=token)
+        return _chat_completion("stop", content="Done" if seen[-1].get("items") else "Missed page")
+
+    runner = _mock_chat_runner(handler, tool=ToolSpec("lookup", "", {}, lookup), api_key=key)
+    result = asyncio.run(runner.run_case(_chat_case()))
+    assert result.status == "passed"
+    assert seen[0] == {
+        "page": {"next_page_token": cursor},
+        "api_key": "[redacted]",
+        "note": "[redacted]",
+    }
+    assert seen[1] == {"items": ["record"]}
+    assert cursor not in result.model_dump_json()
 
 

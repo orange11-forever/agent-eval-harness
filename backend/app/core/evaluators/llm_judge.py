@@ -75,10 +75,12 @@ def _json(payload: str | bytes | bytearray):
 
 def _observable_steps(steps: list[TrajectoryStep]) -> Iterable[dict]:
     for step in steps:
+        location = {"actor": step.actor, "turn": step.turn}
         if step.kind == "tool" and step.tool is not None:
             call = step.tool
             yield {
                 "event": "tool",
+                **location,
                 "name": call.name,
                 "arguments": call.arguments,
                 "result": call.result,
@@ -86,13 +88,17 @@ def _observable_steps(steps: list[TrajectoryStep]) -> Iterable[dict]:
             }
         elif step.kind in ("prompt", "response"):
             content: JsonValue = step.content
-            # A structured reply may already have been serialized by the adapter.
-            if step.kind == "response" and step.content.lstrip().startswith(("{", "[")):
+            if step.content_format == "json":
                 try:
                     content = _json(step.content)
-                except ValueError:
+                except (ValueError, RecursionError):
                     pass
-            yield {"event": step.kind, "content": content}
+            yield {
+                "event": step.kind,
+                **location,
+                "content_format": step.content_format,
+                "content": content,
+            }
 
 
 def _failed(case: GoldenCase, reason: str) -> list[EvalScore]:

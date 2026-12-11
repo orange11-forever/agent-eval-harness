@@ -34,12 +34,26 @@ function matchesSearch(item: DatasetCasePreview, term: string): boolean {
   return haystacks.some(value => value.toLowerCase().includes(term));
 }
 
+function ToolSequence({ names }: { names: string[] }) {
+  return names.length > 0 ? (
+    <div className="chip-row">
+      {names.map((name, index) => <code key={`${name}-${index}`} className="tag">{name}</code>)}
+    </div>
+  ) : (
+    <p className="muted">预期不调用工具</p>
+  );
+}
+
 function CaseCard({ item, expanded, onToggle }: {
   item: DatasetCasePreview;
   expanded: boolean;
   onToggle: () => void;
 }) {
   const firstTurn = item.turns[0] ?? "";
+  const caseTools = item.expected_case_tools;
+  const turnTools = Object.entries(item.expected_turn_tools ?? {});
+  const legacyTools = caseTools === undefined && item.expected_tools.length > 0 ? item.expected_tools : null;
+  const summaryTools = caseTools ?? legacyTools ?? [];
   return (
     <article className="case-card">
       <button
@@ -71,11 +85,14 @@ function CaseCard({ item, expanded, onToggle }: {
                 {tag}
               </span>
             ))}
-            <span className="badge neutral">
-              {item.expected_tools.length > 0
-                ? `工具: ${item.expected_tools.slice(0, 3).join(", ")}${item.expected_tools.length > 3 ? ` +${item.expected_tools.length - 3}` : ""}`
-                : "零工具"}
-            </span>
+            {caseTools?.length === 0 && <span className="badge neutral">整段对话零工具</span>}
+            {summaryTools.length > 0 && (
+              <span className="badge neutral">
+                工具 {summaryTools.slice(0, 3).join(", ")}
+                {summaryTools.length > 3 && ` +${summaryTools.length - 3}`}
+              </span>
+            )}
+            {turnTools.length > 0 && <span className="badge neutral">逐轮工具断言</span>}
             {item.has_output_schema && <span className="badge good">JSON Schema</span>}
             {item.has_answer_pattern && <span className="badge good">正则</span>}
             {item.per_turn_count > 0 && <span className="badge neutral">逐轮: {integer(item.per_turn_count)}</span>}
@@ -101,14 +118,21 @@ function CaseCard({ item, expanded, onToggle }: {
           <div className="case-detail-grid">
             <div className="case-detail-block">
               <h4>预期工具调用</h4>
-              {item.expected_tools.length > 0 ? (
-                <div className="chip-row">
-                  {item.expected_tools.map((tool, index) => (
-                    <code key={`${tool}-${index}`} className="tag">{tool}</code>
-                  ))}
+              {caseTools && (
+                <div>
+                  <strong>整段对话</strong>
+                  <ToolSequence names={caseTools} />
                 </div>
-              ) : (
-                <p className="muted" style={{ fontSize: 12.5 }}>预期不调用任何工具（空列表）</p>
+              )}
+              {turnTools.map(([turn, names]) => (
+                <div key={turn}>
+                  <strong>第 {turn} 轮</strong>
+                  <ToolSequence names={names} />
+                </div>
+              ))}
+              {legacyTools && <ToolSequence names={legacyTools} />}
+              {!caseTools && turnTools.length === 0 && !legacyTools && (
+                <p className="muted">{caseTools === null ? "未设置工具断言" : "预览未提供工具断言详情"}</p>
               )}
             </div>
 

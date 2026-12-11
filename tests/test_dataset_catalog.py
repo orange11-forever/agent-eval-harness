@@ -4,7 +4,6 @@ import asyncio
 import json
 import os
 import sysconfig
-from pathlib import Path
 
 import pytest
 

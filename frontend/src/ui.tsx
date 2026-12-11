@@ -115,8 +115,8 @@ export function MetricStrip({ metrics }: { metrics: RunMetrics }) {
       </div>
       <div>
         <dt>平均延迟</dt>
-        <dd>{milliseconds(metrics.mean_latency_ms)}<em>ms</em></dd>
-        <small>P95 {duration(metrics.p95_latency_ms)}</small>
+        <dd>{metrics.mean_latency_ms == null ? "—" : <>{milliseconds(metrics.mean_latency_ms)}<em>ms</em></>}</dd>
+        <small>{metrics.p95_latency_ms == null ? "无延迟样本" : "P95 " + duration(metrics.p95_latency_ms)}</small>
       </div>
       <div>
         <dt>Token 消耗</dt>
