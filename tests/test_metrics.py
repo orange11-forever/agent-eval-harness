@@ -30,6 +30,28 @@ def test_empty_suite_cannot_pass():
         summarize([], 0)
 
 
+def test_circuit_skips_are_excluded_from_latency_only():
+    measured = [result(0), result(20, "timeout"), result(100)]
+    skipped = [
+        result(i, "timeout").model_copy(update={"attempts": 0, "duration_ms": 0})
+        for i in range(101, 141)
+    ]
+    metrics = summarize(measured + skipped, 0.85)
+    assert metrics.mean_latency_ms == 40
+    assert metrics.p95_latency_ms == 100
+    assert metrics.total_cases == 43
+    assert metrics.passed_cases == 2
+    assert metrics.pass_rate == pytest.approx(2 / 43)
+    assert not metrics.gate_passed
+
+
+def test_latency_is_absent_when_no_case_was_attempted():
+    skipped = result(0, "timeout").model_copy(update={"attempts": 0})
+    metrics = summarize([skipped], 0.85)
+    assert metrics.mean_latency_ms is None
+    assert metrics.p95_latency_ms is None
+
+
 def test_error_denominators_follow_case_assertions_and_judge_mode():
     case = GoldenCase(id="1", title="No tools", category="policy", turns=["Hello"], expected={"tools": []})
     rows = [result(1, "timeout")]

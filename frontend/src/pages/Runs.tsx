@@ -1,8 +1,8 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { ChevronLeft, ChevronRight, GitCompareArrows, Search } from "lucide-react";
 import {
-  apiRun, compareHref, isActive, isMeasured, issuesHref, runHref,
-  useResource, type Persona, type Run, type RunStatus, type RunSummary,
+  apiRun, compareHref, hasActive, isActive, isMeasured, issuesHref, runHref,
+  useResource, type Persona, type Run, type RunHistoryPage, type RunSummary,
 } from "../api";
 import { dateTime, integer, percent } from "../format";
 import {
@@ -42,25 +42,34 @@ function Pager({ page, total, pageSize, onPage }: { page: number; total: number;
   );
 }
 
-const statusTabs: { value: "" | RunStatus; label: string }[] = [
+const statusTabs = [
   { value: "", label: "全部" },
-  { value: "running", label: "运行中" },
+  { value: "active", label: "运行中" },
   { value: "completed", label: "已完成" },
   { value: "failed", label: "失败" },
-];
+] as const;
 
-export function RunsPage({ runs, start }: { runs: RunSummary[]; start: () => void }) {
+const historyPageSize = 15;
+
+export function RunsPage({ activeRuns, revision, start }: { activeRuns: boolean; revision: number; start: () => void }) {
   const [search, setSearch] = useState("");
-  const [status, setStatus] = useState<"" | RunStatus>("");
+  const [status, setStatus] = useState<(typeof statusTabs)[number]["value"]>("");
   const [page, setPage] = useState(0);
-  const searchValue = search.trim().toLowerCase();
-  const list = runs.filter(run =>
-    (!status || run.status === status || (status === "running" && run.status === "queued")) &&
-    [run.id, run.version, run.agent, run.dataset ?? ""].some(value => value.toLowerCase().includes(searchValue)),
-  );
-  const visiblePage = Math.min(page, Math.max(0, Math.ceil(list.length / 15) - 1));
+  const term = search.trim();
+  const params = new URLSearchParams({ limit: String(historyPageSize), offset: String(page * historyPageSize) });
+  if (term) params.set("q", term);
+  if (status) params.set("status", status);
+  const poll = useCallback((result: RunHistoryPage) => activeRuns || hasActive(result.items), [activeRuns]);
+  const history = useResource<RunHistoryPage>("/runs/history?" + params.toString(), poll, revision);
+  const result = history.data;
+  // As active runs finish, the last page of a status filter can disappear.
+  useEffect(() => {
+    if (result && !result.items.length && page > 0) {
+      setPage(Math.max(0, Math.ceil(result.total / historyPageSize) - 1));
+    }
+  }, [page, result]);
 
-  if (runs.length === 0) return <FirstRun onStart={start} />;
+  if (result?.total === 0 && !term && !status && !history.error) return <FirstRun onStart={start} />;
 
   return (
     <section className="panel">
@@ -82,16 +91,18 @@ export function RunsPage({ runs, start }: { runs: RunSummary[]; start: () => voi
           onChange={v => { setSearch(v); setPage(0); }}
         />
       </div>
-      {list.length > 0 ? (
+      {history.error && <ErrorPanel message={history.error} retry={history.retry} />}
+      {!result && !history.error && <Loading />}
+      {result && (result.items.length > 0 ? (
         <>
-          <RunTable runs={list.slice(visiblePage * 15, (visiblePage + 1) * 15)} />
-          <Pager page={visiblePage} total={list.length} pageSize={15} onPage={setPage} />
+          <RunTable runs={result.items} />
+          <Pager page={page} total={result.total} pageSize={historyPageSize} onPage={setPage} />
         </>
-      ) : (
+      ) : page === 0 && (
         <Empty title="没有匹配的运行" description="尝试清空关键词或切换状态筛选。">
-          <button className="btn quiet" onClick={() => { setSearch(""); setStatus(""); }}>清除筛选</button>
+          <button className="btn quiet" onClick={() => { setSearch(""); setStatus(""); setPage(0); }}>清除筛选</button>
         </Empty>
-      )}
+      ))}
     </section>
   );
 }

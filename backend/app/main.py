@@ -26,6 +26,8 @@ from backend.app.models.trace import (
     DatasetSummary,
     GoldenCase,
     Run,
+    RunHistoryPage,
+    RunHistoryStatus,
     RunOptions,
     RunSummary,
     TargetSummary,
@@ -213,6 +215,15 @@ def create_app(
     @app.get("/api/runs", response_model=list[RunSummary])
     async def list_runs(limit: int = Query(default=50, ge=1, le=500)) -> list[RunSummary]:
         return await app.state.jobs.db.list_runs(limit)
+
+    @app.get("/api/runs/history", response_model=RunHistoryPage)
+    async def run_history(
+        limit: int = Query(default=15, ge=1, le=500),
+        offset: int = Query(default=0, ge=0, le=2**63 - 1),
+        q: str = "",
+        status: RunHistoryStatus | None = None,
+    ) -> RunHistoryPage:
+        return await app.state.jobs.db.run_history(limit=limit, offset=offset, query=q, status=status)
 
     @app.get("/api/runs/{run_id}", response_model=Run)
     async def get_run(run_id: str) -> Run:

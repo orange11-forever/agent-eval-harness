@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import math
@@ -13,15 +14,22 @@ from time import perf_counter
 from typing import Any, Literal, cast
 
 import httpx
+from jsonschema import Draft202012Validator, SchemaError
 from pydantic import Field, JsonValue, field_validator
+from referencing import Registry
+from referencing.exceptions import Unresolvable
 
 from backend.app.core.adapters.python_adapter import load_factory
 from backend.app.core.runner import TransientAgentError
 from backend.app.core.tracer import (
     current_remaining_timeout,
+    mask_trace_literal,
     public_value,
+    record_decision,
     record_tool,
     record_usage,
+    suppress_traced_handler,
+    unwrap_traced_tool,
 )
 from backend.app.demo_agent.agent import SupportTools
 from backend.app.models.trace import Contract
@@ -61,13 +69,6 @@ class ToolSpec:
     actor: str = "agent"
 
 
-def _unbound_support_method(method: Any, instance: SupportTools) -> Callable[..., Any]:
-    # SupportTools methods carry @trace_tool; unwrap and re-bind so OpenAIChatSession
-    # records each call once with secret redaction and catches invalid kwargs cleanly.
-    raw = getattr(method.__func__, "__wrapped__", method.__func__)
-    return raw.__get__(instance, type(instance))
-
-
 def support_demo_tools() -> list[ToolSpec]:
     """Build per-session ToolSpec wrappers around a fresh SupportTools instance."""
     tools = SupportTools()
@@ -86,7 +87,7 @@ def support_demo_tools() -> list[ToolSpec]:
                 "required": ["topic"],
                 "additionalProperties": False,
             },
-            handler=_unbound_support_method(tools.search_kb, tools),
+            handler=unwrap_traced_tool(tools.search_kb),
             actor="knowledge-base",
         ),
         ToolSpec(
@@ -103,7 +104,7 @@ def support_demo_tools() -> list[ToolSpec]:
                 "required": ["ticket_id"],
                 "additionalProperties": False,
             },
-            handler=_unbound_support_method(tools.get_ticket, tools),
+            handler=unwrap_traced_tool(tools.get_ticket),
             actor="ticket-desk",
         ),
         ToolSpec(
@@ -120,7 +121,7 @@ def support_demo_tools() -> list[ToolSpec]:
                 "required": ["topic"],
                 "additionalProperties": False,
             },
-            handler=_unbound_support_method(tools.create_ticket, tools),
+            handler=unwrap_traced_tool(tools.create_ticket),
             actor="ticket-desk",
         ),
     ]
@@ -229,11 +230,13 @@ def _strip_thinking(text: str) -> str:
     return _THINK_BLOCK_RE.sub("", text)
 
 
-def _sanitize_json(value: JsonValue, api_key: str) -> JsonValue:
-    return (
-        public_value(value, sensitive_literal=api_key)
-        if api_key
-        else public_value(value)
+def _sanitize_json(
+    value: JsonValue, api_key: str, *, for_model: bool = False
+) -> JsonValue:
+    return public_value(
+        value,
+        sensitive_literal=api_key,
+        preserve_pagination_tokens=for_model,
     )
 
 
@@ -284,9 +287,11 @@ def _extract_content_text(raw_content: Any) -> str | None:
                 isinstance(block_type, str) and block_type in _PRIVATE_BLOCK_TYPES
             ) or item.get("channel") == "analysis":
                 continue
-            if block_type == "text" and isinstance(item.get("text"), str):
-                parts.append(_strip_thinking(item["text"]))
-        return "".join(parts)
+            if block_type in ("text", "refusal"):
+                text = item.get(block_type)
+                if isinstance(text, str):
+                    parts.append(text)
+        return _strip_thinking("".join(parts))
     raise ValueError("OpenAI response message content has an unsupported format.")
 
 
@@ -324,15 +329,23 @@ class OpenAIChatSession:
             _resolve_tool_factory(config) if tool_factory is None else tool_factory
         )
         specs = list(resolved_factory()) if resolved_factory is not None else []
-        tools_by_name: dict[str, ToolSpec] = {}
+        tools_by_name: dict[str, tuple[ToolSpec, Draft202012Validator]] = {}
         for spec in specs:
             if not isinstance(spec, ToolSpec):
                 raise ValueError("Custom toolset factory must return ToolSpec items.")
             if spec.name in tools_by_name:
                 raise ValueError(f"Duplicate tool name '{spec.name}' in toolset.")
-            tools_by_name[spec.name] = spec
+            try:
+                Draft202012Validator.check_schema(spec.parameters)
+            except SchemaError as exc:
+                raise ValueError(
+                    f"Tool '{spec.name}' has an invalid arguments schema."
+                ) from exc
+            tools_by_name[spec.name] = (
+                spec,
+                Draft202012Validator(spec.parameters, registry=Registry()),
+            )
 
-        self._tools = specs
         self._tools_by_name = tools_by_name
         self._tool_schemas: list[dict[str, JsonValue]] = [
             {
@@ -361,37 +374,39 @@ class OpenAIChatSession:
         saved_len = len(self._messages)
         self._messages.append({"role": "user", "content": message})
         try:
-            if not self._tools or self._config.max_tool_rounds == 0:
-                raw_content, cleaned_content, _ = await self._complete(
-                    include_tools=False
-                )
-                return self._finish_turn(raw_content, cleaned_content)
+            if not self._tools_by_name or self._config.max_tool_rounds == 0:
+                cleaned_content, _ = await self._complete(include_tools=False)
+                return self._finish_turn(cleaned_content)
 
             for _ in range(self._config.max_tool_rounds):
-                raw_content, cleaned_content, tool_calls = await self._complete(
-                    include_tools=True
-                )
+                cleaned_content, tool_calls = await self._complete(include_tools=True)
                 if tool_calls:
                     await self._execute_tool_calls(cleaned_content, tool_calls)
                     continue
-                return self._finish_turn(raw_content, cleaned_content)
+                return self._finish_turn(cleaned_content)
 
             # Max tool rounds reached: force one tool-free wrap-up completion.
-            raw_content, cleaned_content, _ = await self._complete(include_tools=False)
+            cleaned_content, _ = await self._complete(include_tools=False)
             if not cleaned_content or not cleaned_content.strip():
                 raise RuntimeError(
                     "Model did not return a final response after exhausting tool rounds."
                 )
-            return self._finish_turn(raw_content, cleaned_content)
+            return self._finish_turn(cleaned_content)
         except BaseException:
             del self._messages[saved_len:]
             raise
 
-    def _finish_turn(self, raw_content: Any, cleaned_content: str | None) -> JsonValue:
-        if raw_content is None:
+    def _finish_turn(self, cleaned_content: str | None) -> JsonValue:
+        if not cleaned_content or not cleaned_content.strip():
             raise ValueError("OpenAI target returned an empty assistant message.")
-        assert cleaned_content is not None
-        self._messages.append({"role": "assistant", "content": cleaned_content})
+        self._messages.append(
+            {
+                "role": "assistant",
+                "content": _sanitize_json(
+                    cleaned_content, self._api_key, for_model=True
+                ),
+            }
+        )
         return self._format_output(cleaned_content)
 
     def _format_output(self, cleaned_content: str) -> JsonValue:
@@ -399,9 +414,7 @@ class OpenAIChatSession:
             return _parse_json_object_output(cleaned_content, self._api_key)
         return _sanitize_text(cleaned_content, self._api_key)
 
-    async def _complete(
-        self, *, include_tools: bool
-    ) -> tuple[Any, str | None, list[Any]]:
+    async def _complete(self, *, include_tools: bool) -> tuple[str | None, list[Any]]:
         headers = (
             {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
         )
@@ -478,10 +491,21 @@ class OpenAIChatSession:
         choice = choices[0]
         if not isinstance(choice, dict) or not isinstance(choice.get("message"), dict):
             raise ValueError("OpenAI target choice did not include a valid message.")
-        message = choice["message"]
 
-        raw_content = message.get("content")
-        cleaned_content = _extract_content_text(raw_content)
+        finish_reason = choice.get("finish_reason")
+        if finish_reason in ("length", "content_filter"):
+            message = f"OpenAI completion was incomplete (finish_reason={finish_reason})."
+            record_decision(message, actor="adapter")
+            raise ValueError(message)
+
+        message = choice["message"]
+        refusal = message.get("refusal")
+        if isinstance(refusal, str):
+            public_refusal = _strip_thinking(refusal)
+            if public_refusal.strip():
+                return public_refusal, []
+
+        cleaned_content = _extract_content_text(message.get("content"))
         raw_tool_calls = message.get("tool_calls")
         if raw_tool_calls is None:
             tool_calls: list[Any] = []
@@ -489,7 +513,23 @@ class OpenAIChatSession:
             tool_calls = raw_tool_calls
         else:
             raise ValueError("OpenAI target tool_calls must be a list.")
-        return raw_content, cleaned_content, tool_calls
+        unexpected_tool_finish = finish_reason == "tool_calls" and not (
+            include_tools and tool_calls
+        )
+        missing_public_answer = (
+            not include_tools
+            and tool_calls
+            and not (cleaned_content and cleaned_content.strip())
+        )
+        if (
+            unexpected_tool_finish
+            or missing_public_answer
+            or finish_reason == "function_call"
+        ):
+            raise ValueError(
+                "OpenAI target returned an unexpected tool-only completion."
+            )
+        return cleaned_content, tool_calls
 
     async def _execute_tool_calls(
         self, cleaned_content: str | None, tool_calls: list[Any]
@@ -527,14 +567,21 @@ class OpenAIChatSession:
                 {
                     "id": call_id,
                     "type": "function",
-                    "function": {"name": name, "arguments": args_text},
+                    "function": {
+                        "name": name,
+                        "arguments": _sanitize_json(
+                            args_text, self._api_key, for_model=True
+                        ),
+                    },
                 }
             )
 
         self._messages.append(
             {
                 "role": "assistant",
-                "content": cleaned_content if cleaned_content else None,
+                "content": _sanitize_json(
+                    cleaned_content, self._api_key, for_model=True
+                ),
                 "tool_calls": history_calls,
             }
         )
@@ -546,7 +593,9 @@ class OpenAIChatSession:
             duration_ms = 0.0
             safe_args: dict[str, JsonValue] = {}
             safe_result: JsonValue = None
+            model_result: JsonValue = None
             error_msg: str | None = None
+            cancellation: asyncio.CancelledError | None = None
 
             if parse_error is not None:
                 error_msg = _sanitize_text(parse_error, self._api_key)
@@ -555,43 +604,48 @@ class OpenAIChatSession:
                 sanitized_args = _sanitize_json(
                     _to_json_safe(parsed_args), self._api_key
                 )
-                safe_args = (
-                    sanitized_args if isinstance(sanitized_args, dict) else {}
-                )
-                spec = self._tools_by_name.get(name)
-                if spec is None:
+                safe_args = sanitized_args if isinstance(sanitized_args, dict) else {}
+                tool = self._tools_by_name.get(name)
+                if tool is None:
                     error_msg = _sanitize_text(
                         f"Unknown tool '{safe_name}'.", self._api_key
                     )
                 else:
+                    spec, validator = tool
                     actor = spec.actor
-                    safe_name = spec.name
-                    started = perf_counter()
-                    try:
-                        outcome = spec.handler(**parsed_args)
-                        raw_result = (
-                            await outcome if inspect.isawaitable(outcome) else outcome
-                        )
-                    except Exception as exc:
-                        error_msg = _sanitize_text(
-                            f"{type(exc).__name__}: {exc}", self._api_key
-                        )
-                    else:
-                        safe_result = _sanitize_json(
-                            _to_json_safe(raw_result), self._api_key
-                        )
-                    duration_ms = (perf_counter() - started) * 1000
+                    error_msg = _tool_arguments_problem(validator, parsed_args)
+                    if error_msg is None:
+                        started = perf_counter()
+                        try:
+                            with mask_trace_literal(self._api_key):
+                                outcome = await _call_tool(spec.handler, parsed_args)
+                        except asyncio.CancelledError as exc:
+                            cancellation = exc
+                            error_msg = "Tool execution was cancelled."
+                        except Exception as exc:
+                            error_msg = _sanitize_text(
+                                f"{type(exc).__name__}: {exc}", self._api_key
+                            )
+                        else:
+                            json_result = _to_json_safe(outcome)
+                            safe_result = _sanitize_json(json_result, self._api_key)
+                            model_result = _sanitize_json(
+                                json_result, self._api_key, for_model=True
+                            )
+                        duration_ms = (perf_counter() - started) * 1000
 
             record_tool(
                 safe_name,
                 safe_args,
                 safe_result,
-                actor=actor,
+                actor=_sanitize_text(actor, self._api_key),
                 duration_ms=duration_ms,
                 error=error_msg,
             )
+            if cancellation is not None:
+                raise cancellation
             tool_payload = (
-                {"error": error_msg} if error_msg is not None else safe_result
+                {"error": error_msg} if error_msg is not None else model_result
             )
             self._messages.append(
                 {
@@ -600,6 +654,27 @@ class OpenAIChatSession:
                     "content": json.dumps(tool_payload, ensure_ascii=False),
                 }
             )
+
+
+def _tool_arguments_problem(
+    validator: Draft202012Validator, arguments: dict[str, Any]
+) -> str | None:
+    try:
+        violation = next(validator.iter_errors(arguments), None)
+    except (Unresolvable, RecursionError):
+        return "Tool arguments schema contains an unresolved or recursive reference."
+    if violation is not None:
+        return "Tool arguments do not match the tool schema."
+    return None
+
+
+async def _call_tool(handler: Callable[..., Any], arguments: dict[str, Any]) -> Any:
+    # The adapter owns this trace event and applies its target's credential redaction.
+    with suppress_traced_handler(handler):
+        if inspect.iscoroutinefunction(handler):
+            return await handler(**arguments)
+        outcome = await asyncio.to_thread(handler, **arguments)
+        return await outcome if inspect.isawaitable(outcome) else outcome
 
 
 def _parse_tool_arguments(

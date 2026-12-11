@@ -17,6 +17,7 @@ Rate = Annotated[float, Field(ge=0, le=1)]
 Nonnegative = Annotated[float, Field(ge=0)]
 CaseStatus = Literal["passed", "failed", "error", "timeout"]
 RunStatus = Literal["queued", "running", "completed", "failed"]
+RunHistoryStatus = RunStatus | Literal["active"]
 TARGET_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
 DATASET_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
 _DATASET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
@@ -114,6 +115,14 @@ class GoldenCase(Contract):
     expected: Expectations
     rubric: dict[str, str] = Field(default_factory=default_rubric, min_length=1)
 
+    @field_validator("category")
+    @classmethod
+    def clean_category(cls, value: str) -> str:
+        category = value.strip()
+        if not category:
+            raise ValueError("category must not be blank")
+        return category
+
     @field_validator("tags")
     @classmethod
     def clean_tags(cls, value: list[str]) -> list[str]:
@@ -188,6 +197,7 @@ class TrajectoryStep(Contract):
     turn: int | None = Field(default=None, ge=1)
     content_format: Literal["text", "json"] = "text"
     elapsed_ms: Nonnegative = 0
+    started_ms: Nonnegative | None = None
     duration_ms: Nonnegative = 0
     attempt: int = Field(default=1, ge=1)
     input_tokens: int = Field(default=0, ge=0)
@@ -227,8 +237,8 @@ class RunMetrics(Contract):
     passed_cases: int
     pass_rate: Rate
     gate_passed: bool
-    mean_latency_ms: Nonnegative
-    p95_latency_ms: Nonnegative
+    mean_latency_ms: Nonnegative | None
+    p95_latency_ms: Nonnegative | None
     input_tokens: int
     output_tokens: int
     estimated_cost_usd: Nonnegative | None
@@ -259,6 +269,11 @@ class Run(RunSummary):
     options: RunOptions
 
 
+class RunHistoryPage(Contract):
+    items: list[RunSummary]
+    total: int = Field(ge=0)
+
+
 class Comparison(Contract):
     baseline: RunSummary
     candidate: RunSummary
@@ -273,6 +288,8 @@ class DatasetCasePreview(Contract):
     tags: list[str] = Field(default_factory=list)
     turns: list[str]
     expected_tools: list[str] = Field(default_factory=list)
+    expected_case_tools: list[str] | None = None
+    expected_turn_tools: dict[int, list[str]] = Field(default_factory=dict)
     has_output_schema: bool = False
     has_answer_pattern: bool = False
     per_turn_count: int = 0

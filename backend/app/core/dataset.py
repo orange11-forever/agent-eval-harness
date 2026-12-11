@@ -2,6 +2,7 @@
 import hashlib
 import sysconfig
 from collections.abc import Sequence
+from io import StringIO
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -39,8 +40,9 @@ def read_dataset(path: str | Path = DEFAULT_DATASET, *, display_name: str | None
     data = path.read_bytes()
     cases: list[GoldenCase] = []
     ids: set[str] = set()
-    for number, line in enumerate(data.decode("utf-8-sig").splitlines(), 1):
-        if not line.strip():
+    # JSON strings may contain Unicode line separators without ending a record.
+    for number, line in enumerate(StringIO(data.decode("utf-8-sig"), newline=None), 1):
+        if not line.strip(" \t\r\n"):
             continue
         try:
             case = GoldenCase.model_validate_json(line)
@@ -102,15 +104,17 @@ def subset_digest(
 
 def case_preview(case: GoldenCase) -> DatasetCasePreview:
     """Build a lightweight UI/API preview for a golden case."""
-    if case.expected.tools is not None:
-        expected_tools = [tool.name for tool in case.expected.tools]
-    else:
-        expected_tools = [
-            tool.name
-            for turn in case.expected.per_turn
-            if turn.tools is not None
-            for tool in turn.tools
-        ]
+    case_tools = None if case.expected.tools is None else [tool.name for tool in case.expected.tools]
+    turn_tools = {
+        turn.turn: [tool.name for tool in turn.tools]
+        for turn in case.expected.per_turn
+        if turn.tools is not None
+    }
+    expected_tools = (
+        case_tools
+        if case_tools is not None
+        else [tool for tools in turn_tools.values() for tool in tools]
+    )
     return DatasetCasePreview(
         id=case.id,
         title=case.title,
@@ -119,6 +123,8 @@ def case_preview(case: GoldenCase) -> DatasetCasePreview:
         tags=list(case.tags),
         turns=list(case.turns),
         expected_tools=expected_tools,
+        expected_case_tools=case_tools,
+        expected_turn_tools=turn_tools,
         has_output_schema=(
             case.expected.output_schema is not None
             or any(turn.output_schema is not None for turn in case.expected.per_turn)

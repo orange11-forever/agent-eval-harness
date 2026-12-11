@@ -6,6 +6,7 @@ import {
 import { apiCase, caseHref, useResource, type CaseResult, type TraceStep } from "../api";
 import { duration, integer, percent, stepLabels } from "../format";
 import { JsonCode } from "../jsonView";
+import { stepInterval } from "../traceTiming";
 import { CaseBadge, Empty, ErrorPanel, Loading } from "../ui";
 
 const stepIcons = {
@@ -25,7 +26,7 @@ function turnScoreLabel(name: string) {
   return match ? `第 ${match[1]} 轮 · ${turnChecks[match[2]]}` : null;
 }
 
-function StepDetail({ step, position, total }: { step: TraceStep; position: number; total: number }) {
+function StepDetail({ step, startMs, position, total }: { step: TraceStep; startMs: number; position: number; total: number }) {
   const Icon = stepIcons[step.kind];
   const jsonResponse = step.kind === "response" && step.content_format === "json";
   return (
@@ -47,7 +48,7 @@ function StepDetail({ step, position, total }: { step: TraceStep; position: numb
         {step.turn != null && <div><dt>对话轮次</dt><dd>第 {step.turn} 轮</dd></div>}
         <div><dt>执行者</dt><dd className="mono">{step.actor}</dd></div>
         <div><dt>尝试次数</dt><dd>第 {step.attempt} 次</dd></div>
-        <div><dt>相对偏移</dt><dd className="mono">+{duration(step.elapsed_ms)}</dd></div>
+        <div><dt>开始偏移</dt><dd className="mono">+{duration(startMs)}</dd></div>
         <div><dt>步骤耗时</dt><dd className="mono">{duration(step.duration_ms)}</dd></div>
         <div>
           <dt>Token (入/出)</dt>
@@ -92,14 +93,17 @@ function Replay({
     () => [...result.steps].sort((a, b) => a.attempt - b.attempt || a.index - b.index),
     [result.steps],
   );
+  const intervals = useMemo(
+    () => steps.map(step => stepInterval(step, result.duration_ms)),
+    [steps, result.duration_ms],
+  );
   const totalSpan = useMemo(() => {
     let maxEnd = result.duration_ms || 0;
-    for (const s of steps) {
-      const end = (s.elapsed_ms || 0) + (s.duration_ms || 0);
+    for (const [, end] of intervals) {
       if (end > maxEnd) maxEnd = end;
     }
     return maxEnd > 0 ? maxEnd : 1;
-  }, [steps, result.duration_ms]);
+  }, [intervals, result.duration_ms]);
 
   const requested = query.get("step");
   const attempt = query.get("attempt");
@@ -191,9 +195,9 @@ function Replay({
           <ol className="step-list" aria-label="执行事件瀑布流">
             {steps.map((step, index) => {
               const Icon = stepIcons[step.kind];
-              const leftPct = Math.min(96, Math.max(0, ((step.elapsed_ms || 0) / totalSpan) * 100));
-              const rawWidth = ((step.duration_ms || 0) / totalSpan) * 100;
-              const widthPct = Math.min(100 - leftPct, Math.max(2, rawWidth));
+              const [start, end] = intervals[index];
+              const leftPct = (start / totalSpan) * 100;
+              const widthPct = Math.max(2, ((end - start) / totalSpan) * 100);
               return (
                 <li key={step.attempt + "/" + step.index + "/" + index}>
                   <button aria-current={index === current ? "step" : undefined} onClick={() => manual(index)}>
@@ -203,12 +207,12 @@ function Replay({
                         <strong>{step.tool?.name ?? stepLabels[step.kind]}</strong>
                         <small>{step.turn != null ? `T${step.turn} · ` : ""}{step.actor}</small>
                       </span>
-                      <span className="step-time">+{duration(step.elapsed_ms)}</span>
+                      <span className="step-time">+{duration(start)}</span>
                     </span>
                     <span className="waterfall-track" aria-hidden="true">
                       <span
                         className={"waterfall-bar " + step.kind}
-                        style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                        style={{ left: `${Math.min(leftPct, 100 - widthPct)}%`, width: `${widthPct}%` }}
                       />
                     </span>
                   </button>
@@ -216,7 +220,7 @@ function Replay({
               );
             })}
           </ol>
-          <StepDetail step={steps[current]} position={current} total={steps.length} />
+          <StepDetail step={steps[current]} startMs={intervals[current][0]} position={current} total={steps.length} />
         </div>
       )}
     </section>

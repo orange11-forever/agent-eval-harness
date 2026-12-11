@@ -141,6 +141,54 @@ def test_datasets_endpoints_hot_reload_and_error_isolation(tmp_path, monkeypatch
         assert client.get("/api/datasets/added").status_code == 200
 
 
+def test_dataset_preview_distinguishes_case_and_turn_tool_assertions(tmp_path):
+    base = json.loads(_vpn_case("base"))
+    tool = {"name": "search_kb"}
+    cases = [
+        {**base, "id": "omitted", "expected": {"answer_pattern": "reset"}},
+        {**base, "id": "zero", "expected": {"tools": []}},
+        {**base, "id": "per-turn", "turns": ["One", "Two"],
+         "expected": {"per_turn": [{"turn": 1, "tools": []}, {"turn": 2, "tools": [tool]}]}},
+        {**base, "id": "both", "expected": {"tools": [tool], "per_turn": [{"turn": 1, "tools": [tool]}]}},
+    ]
+    path = tmp_path / "tools.jsonl"
+    path.write_text("\n".join(map(json.dumps, cases)), encoding="utf-8")
+
+    with TestClient(create_app(database_url="sqlite+aiosqlite:///:memory:", dataset_path=path)) as client:
+        response = client.get("/api/datasets/tools")
+        assert response.status_code == 200, response.text
+        previews = response.json()["cases"]
+
+    assert [
+        (preview["id"], preview["expected_tools"], preview.get("expected_case_tools", "missing"),
+         preview.get("expected_turn_tools"))
+        for preview in previews
+    ] == [
+        ("omitted", [], None, {}),
+        ("zero", [], [], {}),
+        ("per-turn", ["search_kb"], None, {"1": [], "2": ["search_kb"]}),
+        ("both", ["search_kb"], ["search_kb"], {"1": ["search_kb"]}),
+    ]
+
+
+def test_category_from_dataset_preview_can_select_a_run(tmp_path):
+    padded = json.loads(_vpn_case("vpn"))
+    padded["category"] = " \tknowledge-base "
+    path = tmp_path / "padded.jsonl"
+    path.write_text(json.dumps(padded) + "\n" + _ticket_case("ticket"), encoding="utf-8")
+    with TestClient(create_app(database_url="sqlite+aiosqlite:///:memory:", dataset_path=path)) as client:
+        response = client.get("/api/datasets/padded")
+        assert response.status_code == 200, response.text
+        detail = response.json()
+        category = detail["cases"][0]["category"]
+        response = client.post("/api/runs", json={"dataset": detail["id"], "categories": [category]})
+        assert response.status_code == 202, response.text
+        run = _wait_for_run(client, response.json()["id"])
+
+    assert category == "knowledge-base"
+    assert [case["case_id"] for case in run["cases"]] == ["vpn"]
+
+
 def test_runs_select_dataset_and_subset_filters(tmp_path, monkeypatch):
     monkeypatch.delenv("HARNESS_DATASETS_DIR", raising=False)
     monkeypatch.delenv("HARNESS_DATASET", raising=False)

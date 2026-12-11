@@ -43,7 +43,8 @@ function App() {
   const detail = section === "runs" && Boolean(runId) && route.parts.length === 2;
   const datasetsRoute = section === "datasets" && route.parts.length <= 2;
   const datasetId = section === "datasets" ? route.parts[1] : undefined;
-  const collection = (!section || section === "runs" || section === "compare") && route.parts.length <= 1;
+  const historyRoute = section === "runs" && route.parts.length === 1;
+  const summaryRoute = (!section || section === "compare") && route.parts.length <= 1;
 
   const openCreate = () => { setRunPreset(undefined); setMenuOpen(false); setCreating(true); };
   const openCreateWithPreset = (preset: RunPreset) => { setRunPreset(preset); setMenuOpen(false); setCreating(true); };
@@ -163,7 +164,7 @@ function App() {
               className="icon-btn bare"
               aria-label="刷新运行记录"
               title="刷新运行记录"
-              onClick={runs.retry}
+              onClick={() => setRevision(value => value + 1)}
               disabled={runs.loading}
             >
               <RefreshCw size={14} />
@@ -225,19 +226,18 @@ function App() {
         </header>
 
         <main id="main-content" tabIndex={-1} className="main-frame">
-          {collection && runs.error && <ErrorPanel message={runs.error} retry={runs.retry} />}
-          {collection && !runs.data && !runs.error && <Loading />}
-          {collection && runs.data && (
+          {historyRoute && <RunsPage activeRuns={hasActive(items)} revision={revision} start={openCreate} />}
+          {summaryRoute && runs.error && <ErrorPanel message={runs.error} retry={runs.retry} />}
+          {summaryRoute && !runs.data && !runs.error && <Loading />}
+          {summaryRoute && runs.data && (
             !section
               ? <Dashboard runs={items} currentId={route.query.get("run")} start={openCreate} />
-              : section === "compare"
-                ? <ComparePage runs={items} query={route.query} start={openCreate} />
-                : <RunsPage runs={items} start={openCreate} />
+              : <ComparePage runs={items} query={route.query} start={openCreate} />
           )}
           {detail && <RunPage key={runId} id={runId} runs={items} issuesOnly={route.query.get("status") === "issues"} />}
           {trace && <TraceReplay key={runId + "/" + caseId} id={runId} caseId={caseId} query={route.query} drawerOpen={creating} />}
           {datasetsRoute && <DatasetsPage selectedId={datasetId} onStartWithPreset={openCreateWithPreset} />}
-          {!collection && !detail && !trace && !datasetsRoute && (
+          {!summaryRoute && !historyRoute && !detail && !trace && !datasetsRoute && (
             <section className="panel">
               <Empty title="页面不存在" description="可以从侧边栏进入概览、运行记录、数据集或版本对比。">
                 <a className="btn quiet" href="#/">返回概览<ArrowRight size={14} /></a>

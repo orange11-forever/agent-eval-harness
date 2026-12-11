@@ -103,6 +103,7 @@ python -m pytest tests/test_golden.py --eval-dataset=datasets/smoke_cases.jsonl 
 | `GET /api/datasets/{id}` | 读取指定数据集的只读详情与用例预览列表。 |
 | `POST /api/runs` | 提交配置（支持可选 `dataset` 与 `categories` / `tags` / `personas` / `case_ids` 子集筛选）并返回 HTTP 202 与运行 ID。 |
 | `GET /api/runs?limit=50` | 按时间倒序返回摘要，支持 1–500 条。 |
+| `GET /api/runs/history` | 返回当前页的 `items` 和匹配总数 `total`。用 `limit`、`offset` 翻页，`q` 搜索整个历史中的版本、Agent、数据集或 ID，`status=active` 包含排队和运行中的评测。 |
 | `GET /api/runs/{id}` | 查看运行状态、参数、进度、指标与用例目录。 |
 | `GET /api/runs/{id}/cases/{case_id}` | 读取该用例所有尝试的 Trace、最终输出和扣分理由。 |
 | `GET /api/compare?baseline={id}&candidate={id}` | 比较两次已完成运行，差值为候选减基线。 |
@@ -119,7 +120,7 @@ Invoke-RestMethod "http://127.0.0.1:8000/api/runs/$($run.id)"
 
 ## 指标口径
 
-平均耗时与 P95 以用例为单位，计入重试和评估时间，P95 使用最近秩。工具准确率是声明工具断言的用例中，工具序列与参数全部匹配的比例。两个维度的通过率按用例汇总，各维度须通过其全部适用断言。每次运行记录数据集字节的 SHA-256，便于识别不同版本的样本。
+平均耗时与 P95 使用实际执行过的用例，计入其重试和评估时间，P95 使用最近秩。熔断跳过的用例计入通过率分母，全部用例都跳过时延迟指标为 `null`。工具准确率是声明工具断言的用例中，工具序列与参数全部匹配的比例。两个维度的通过率按用例汇总，各维度须通过其全部适用断言。每次运行记录数据集字节的 SHA-256，便于识别不同版本的样本。
 
 Token 用量累计被测 Agent 在所有尝试中报告的输入与输出，Demo 的估算值在 Trace 标为 `estimated`。同时设置 `HARNESS_INPUT_USD_PER_MILLION` 和 `HARNESS_OUTPUT_USD_PER_MILLION` 后，将按各自单价计算估算美元成本；未设置价格时返回 `null`。裁判服务的账单单独核算。
 
@@ -138,6 +139,21 @@ python -m pytest tests/test_golden.py --eval-targets=targets.json --eval-agent=l
 1. **`python`（进程内工厂）**：指定 `factory`（`module.path:callable`）与可选的 `kwargs`。工厂每次调用返回一个新会话对象，实现 `async respond(self, message: str)` 并返回可序列化的 JSON 值；同一用例的多轮消息共用会话，重试会创建新会话。`@trace_tool(actor="ticket-desk")` 可包装同步或异步工具；已有 SDK 回调可以调用 `record_tool`、`record_decision` 和 `record_usage`。Trace 展示适配器显式提供的公开决策摘要、工具入出参和参与者。
 2. **`http`（远程 HTTP 协议）**：向配置的 `url` 发送 `POST` JSON 请求，请求体为 `{"evaluation_id": "...", "session_id": "...", "turn": 1, "message": "..."}`（当 `evaluation_id` 存在时附带请求头 `X-Idempotency-Key: <evaluation_id>:<turn>`），响应返回 JSON `{"output": ..., "decisions": [...], "tool_calls": [...], "usage": {"input_tokens": ..., "output_tokens": ..., "source": ...}}`。`headers` 中可使用 `"env:VAR"` 引用环境变量，解析后的密钥与内网地址不会进入 Trace 或 `/api/targets` 摘要。
 3. **`openai_chat`（OpenAI 兼容模型）**：配置 `base_url`、`model`、`api_key_env`、`system_prompt`、`temperature`、`max_tokens`、`max_tool_rounds` 与 `response_format`（`text` 或 `json_object`），请求 `<base_url>/chat/completions`。将 `toolset` 设为 `"support_demo"` 可直接挂载内置工单工具集评测开放模型，也可填入 `module:factory` 返回自定义 `ToolSpec` 列表；模型推理内容与 API Key 会自动脱敏，不进入 Trace。
+
+HTTP 目标在同一用例的多轮对话和重试中复用 `session_id`。远端服务应按逐轮幂等键缓存已完成的操作，使重放能恢复原对话进度。
+
+OpenAI 适配器在调用工具前按声明的 JSON Schema 校验参数。模型的公开拒答作为回答评分，截断和内容过滤的结束原因记入轨迹。同步工具在工作线程运行，已开始的同步操作可能在用例超时后继续执行，带写入的工具应使用幂等键。
+
+Python 适配器把同步工具交给普通线程池或把回调注册给 SDK 时，请在当前 `respond` 里用 `bind_trace_context` 绑定它所属的尝试和轮次。直接使用 `asyncio.to_thread` 时，上下文会自动传递。
+
+```python
+import asyncio
+
+from backend.app.core.tracer import bind_trace_context
+
+# 在异步 respond 方法内，将同步 lookup 提交给默认线程池。
+result = await asyncio.get_running_loop().run_in_executor(None, bind_trace_context(lookup), message)
+```
 
 框架同时保留单一环境变量 `HARNESS_AGENT_FACTORY` 的向后兼容方式（若未在 `targets.json` 中显式覆盖 `custom`，该入口继续可用）：
 

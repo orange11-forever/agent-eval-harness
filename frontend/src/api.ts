@@ -15,6 +15,8 @@ export interface DatasetCasePreview {
   tags: string[];
   turns: string[];
   expected_tools: string[];
+  expected_case_tools?: string[] | null;
+  expected_turn_tools?: Record<string, string[]>;
   has_output_schema: boolean;
   has_answer_pattern: boolean;
   per_turn_count: number;
@@ -63,8 +65,8 @@ export interface RunMetrics {
   passed_cases: number;
   pass_rate: number;
   gate_passed: boolean;
-  mean_latency_ms: number;
-  p95_latency_ms: number;
+  mean_latency_ms: number | null;
+  p95_latency_ms: number | null;
   input_tokens: number;
   output_tokens: number;
   estimated_cost_usd: number | null;
@@ -102,6 +104,11 @@ export interface CaseSummary {
   error: string | null;
 }
 
+export interface RunHistoryPage {
+  items: RunSummary[];
+  total: number;
+}
+
 export interface RunOptions {
   version: string;
   agent: string;
@@ -131,6 +138,7 @@ export interface TraceStep {
   turn?: number | null;
   content_format?: "text" | "json";
   elapsed_ms: number;
+  started_ms?: number | null;
   duration_ms: number;
   attempt: number;
   input_tokens: number;

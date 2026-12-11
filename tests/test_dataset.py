@@ -114,6 +114,30 @@ def test_filter_cases_and_subset_digest_semantics():
     assert p2.reference == ""
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_read_dataset_keeps_unicode_separators_within_the_json_record(tmp_path, newline):
+    path = tmp_path / "cases.jsonl"
+    message = "First\nSecond\rThird\u2028Fourth\u2029Fifth\u0085Sixth"
+    case = {"id": "first", "title": "One", "category": "single", "turns": [message], "expected": {"tools": []}}
+    first = json.dumps(case, ensure_ascii=False)
+    second = json.dumps({**case, "id": "second"})
+    raw = f"\ufeff{first}{newline}{newline}{second}{newline}".encode("utf-8")
+    path.write_bytes(raw)
+
+    cases, digest = read_dataset(path)
+    assert [item.id for item in cases] == ["first", "second"]
+    assert [item.turns for item in cases] == [[message], [message]]
+    assert digest == hashlib.sha256(raw).hexdigest()
+
+
+def test_read_dataset_rejects_blank_category(tmp_path):
+    path = tmp_path / "cases.jsonl"
+    case = {"id": "one", "title": "One", "category": " \t ", "turns": ["Hi"], "expected": {"tools": []}}
+    path.write_text(json.dumps(case), encoding="utf-8")
+    with pytest.raises(ValueError, match=r":1:.*category"):
+        read_dataset(path)
+
+
 def test_run_options_filters_and_legacy_db_summary():
     opts = RunOptions(
         dataset="smoke_cases",

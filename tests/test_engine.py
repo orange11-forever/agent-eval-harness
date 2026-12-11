@@ -1,17 +1,22 @@
 import asyncio
 import json
+from functools import partial, wraps
+from threading import Barrier
+from time import perf_counter
 
 import pytest
 
 from backend.app.core.evaluators.rule_eval import RuleEvaluator
 from backend.app.core.runner import Runner
 from backend.app.core.tracer import (
+    current_evaluation_id,
     public_value,
     record_decision,
+    record_tool,
     record_usage,
     trace_tool,
 )
-from backend.app.models.trace import GoldenCase, RunOptions
+from backend.app.models.trace import GoldenCase, RunOptions, TrajectoryStep
 
 
 def case(case_id, *messages, tools=None):
@@ -532,6 +537,222 @@ def test_redacted_response_remains_valid_replayable_json():
     )
     (response,) = [step for step in result.steps if step.kind == "response"]
     assert json.loads(response.content) == result.output
+
+
+def test_public_token_counts_preserve_schema_and_tool_argument_types():
+    class Adapter:
+        async def respond(self, _message):
+            record_tool("allocate", {"max_tokens": 128})
+            record_tool("allocate", {"max_tokens": 256})
+            return {"remaining_tokens": 12, "access_token": "fixture-key"}
+
+    golden = GoldenCase(
+        id="token-counts", title="Token counts", category="adapter", turns=["go"],
+        expected={
+            "max_repeats": 1,
+            "tools": [
+                {"name": "allocate", "arguments": {"max_tokens": 128}},
+                {"name": "allocate", "arguments": {"max_tokens": 256}},
+            ],
+            "output_schema": {
+                "properties": {"remaining_tokens": {"type": "integer"}},
+                "required": ["remaining_tokens"],
+            },
+        },
+    )
+    result = asyncio.run(Runner(RunOptions(), agent_factory=Adapter).run_case(golden))
+    assert result.status == "passed"
+    assert result.output == {"remaining_tokens": 12, "access_token": "[redacted]"}
+    assert public_value({"max_tokens": "opaque-string"}) == {"max_tokens": "[redacted]"}
+
+
+def test_model_facing_pagination_cursors_remain_usable_in_serialized_results():
+    result = '{"NextPageToken":"cursor-next","access_token":"opaque-key",' \
+        '"NextToken":"cursor-listing","next_token":"cursor-nested",' \
+        '"prev_page_token":"cursor-previous","continuation_token":"known-fixture-key"}'
+    assert set(json.loads(public_value(result)).values()) == {"[redacted]"}
+    assert json.loads(public_value(
+        result, sensitive_literal="known-fixture-key", preserve_pagination_tokens=True,
+    )) == {
+        "NextPageToken": "cursor-next",
+        "NextToken": "cursor-listing",
+        "next_token": "cursor-nested",
+        "prev_page_token": "cursor-previous",
+        "access_token": "[redacted]",
+        "continuation_token": "[redacted]",
+    }
+
+
+def test_public_token_limits_and_nested_usage_details_remain_numeric():
+    settings = {
+        "max_input_tokens": 120,
+        "max_output_tokens": 60,
+        "max_completion_tokens": 50,
+        "usage": {
+            "completion_tokens_details": {
+                "audio_tokens": 7,
+                "reasoning_tokens": 8,
+                "accepted_prediction_tokens": 9,
+                "rejected_prediction_tokens": 3,
+            },
+        },
+    }
+    metrics = {**settings, "reasoning_content": "synthetic private text"}
+    assert public_value(metrics) == settings
+    assert public_value({"reasoning_tokens": "not a count"}) == {}
+
+
+def test_bound_executor_callbacks_keep_turns_and_isolate_closed_attempts():
+    from backend.app.core.tracer import bind_trace_context
+
+    async def scenario():
+        callbacks = []
+        barrier = Barrier(2, timeout=5)
+
+        @trace_tool
+        def lookup(message):
+            barrier.wait()
+            return f"{message}:{current_evaluation_id()}"
+
+        def finish_later():
+            record_decision("expired callback")
+            return current_evaluation_id()
+
+        class Adapter:
+            async def respond(self, message):
+                loop = asyncio.get_running_loop()
+                callback = bind_trace_context(lookup)
+                first, second = await asyncio.gather(
+                    loop.run_in_executor(None, callback, message),
+                    loop.run_in_executor(None, callback, message),
+                )
+                assert first == second == f"{message}:{current_evaluation_id()}"
+                callbacks.append(bind_trace_context(finish_later))
+                return message
+
+        runner = Runner(RunOptions(concurrency=2), agent_factory=Adapter)
+        results = await runner.run_cases([
+            case("first", "first-a", "first-b"), case("second", "second-a", "second-b"),
+        ])
+        loop = asyncio.get_running_loop()
+        finished_ids = await asyncio.gather(*(
+            loop.run_in_executor(None, callback) for callback in callbacks
+        ))
+        assert finished_ids == [None] * len(callbacks)
+        for result in results:
+            calls = [step for step in result.steps if step.kind == "tool"]
+            assert result.status == "passed"
+            assert [step.turn for step in calls] == [1, 1, 2, 2]
+            assert [step.tool.arguments["message"] for step in calls] == [
+                f"{result.case_id}-a", f"{result.case_id}-a", f"{result.case_id}-b", f"{result.case_id}-b",
+            ]
+            assert [step.index for step in result.steps] == list(range(len(result.steps)))
+            assert all(step.content != "expired callback" for step in result.steps)
+        assert results[0].steps[1].tool.result != results[1].steps[1].tool.result
+
+    asyncio.run(scenario())
+
+
+def test_unwrap_traced_tool_keeps_binding_and_other_wrappers():
+    from backend.app.core.tracer import unwrap_traced_tool
+
+    def decorator(handler):
+        @wraps(handler)
+        def wrapped(*args, **kwargs):
+            return handler(*args, **kwargs) + "!"
+        return wrapped
+
+    class Tools:
+        text = "hello"
+
+        @trace_tool
+        @decorator
+        def inner(self, message):
+            return self.text + message
+
+        @decorator
+        @trace_tool
+        def outer(self, message):
+            return self.text + message
+
+    async def scenario():
+        tools = Tools()
+
+        class Session:
+            async def respond(self, message):
+                inner = unwrap_traced_tool(tools.inner)
+                outer = unwrap_traced_tool(tools.outer)
+                assert inner.__self__ is tools and inner.__name__ == "inner"
+                assert outer == tools.outer
+                return [inner(message), outer(message)]
+
+        result = await Runner(RunOptions(), agent_factory=Session).run_case(case("unwrap", " world"))
+        assert result.output == ["hello world!", "hello world!"]
+        assert [s.tool.name for s in result.steps if s.tool] == ["outer"]
+
+    asyncio.run(scenario())
+
+
+def test_adapter_can_suppress_only_the_handler_trace_through_outer_wrappers():
+    from backend.app.core.tracer import suppress_traced_handler
+
+    @trace_tool
+    def nested(message):
+        return message
+
+    def decorate(handler):
+        @wraps(handler)
+        def outer(*args, **kwargs):
+            return handler(*args, **kwargs).upper()
+        return outer
+
+    class Tools:
+        @decorate
+        @trace_tool
+        def search(self, prefix, message):
+            return nested(prefix + message)
+
+    class Session:
+        async def respond(self, message):
+            handler = partial(Tools().search, "found ")
+            with suppress_traced_handler(handler):
+                reply = await asyncio.to_thread(handler, message)
+            handler(message)
+            return reply
+
+    result = asyncio.run(Runner(RunOptions(), agent_factory=Session).run_case(case("suppress", "query")))
+    assert result.output == "FOUND QUERY"
+    assert [s.tool.name for s in result.steps if s.tool] == ["nested", "search", "nested"]
+
+
+def test_measured_trace_intervals_survive_round_trip_and_legacy_records_load():
+    @trace_tool
+    async def span():
+        await asyncio.sleep(0.02)
+
+    class Adapter:
+        async def respond(self, _message):
+            await span()
+            started = perf_counter()
+            await asyncio.sleep(0.02)
+            duration_ms = (perf_counter() - started) * 1000
+            record_tool("callback", {}, duration_ms=duration_ms)
+            return "ready"
+
+    result = asyncio.run(Runner(RunOptions(), agent_factory=Adapter).run_case(case("timing", "go")))
+    prompt, tool_span, callback, response = [
+        TrajectoryStep.model_validate_json(s.model_dump_json()) for s in result.steps
+    ]
+    assert prompt.started_ms is None
+    assert tool_span.started_ms == tool_span.elapsed_ms
+    assert tool_span.duration_ms >= 15
+    assert callback.duration_ms >= 15
+    assert callback.started_ms + callback.duration_ms == pytest.approx(callback.elapsed_ms, abs=1)
+    assert response.started_ms == pytest.approx(prompt.elapsed_ms, abs=1)
+    assert response.duration_ms >= 30
+    assert response.started_ms + response.duration_ms == pytest.approx(response.elapsed_ms, abs=1)
+    historic = TrajectoryStep.model_validate({"kind": "response", "index": 1, "elapsed_ms": 46, "duration_ms": 40})
+    assert historic.started_ms is None
 
 
 def test_idempotency_id_is_opaque_unique_per_evaluation_and_stable_on_retry():

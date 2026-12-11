@@ -3,6 +3,7 @@ import time
 from fastapi.testclient import TestClient
 
 from backend.app.main import create_app
+from backend.app.models.trace import RunOptions
 
 
 def wait_for_run(client, run_id):
@@ -47,3 +48,69 @@ def test_persist_compare_and_replay(tmp_path):
     with TestClient(create_app(database_url=url)) as restarted:
         assert len(restarted.get("/api/runs").json()) == 2
         assert restarted.get(trace_url).json() == trace
+
+
+def test_history_pages_and_search_include_runs_older_than_the_recent_list():
+    with TestClient(create_app(database_url="sqlite+aiosqlite:///:memory:")) as client:
+        store = client.app.state.jobs.db
+
+        async def seed():
+            oldest = await store.create("history", RunOptions(
+                version="Release_%/Legacy", agent="archived-agent", dataset="old-suite",
+            ), 1, "0" * 64)
+            await store.fail("history", "Interrupted", oldest.id)
+            for i in range(50):
+                await store.create("history", RunOptions(version=f"Release-{i}"), 1, "1" * 64)
+            return oldest.id
+
+        oldest_id = client.portal.call(seed)
+        assert len(client.get("/api/runs").json()) == 50
+        path = "/api/runs/history"
+        response = client.get(path, params={"offset": 50, "limit": 15})
+        assert response.status_code == 200
+        page = response.json()
+        assert page["total"] == 51
+        assert [item["id"] for item in page["items"]] == [oldest_id]
+        for query in ("rELEase_%", "%", "_", "ARCHIVED-agent", "old-suite", oldest_id):
+            filtered = client.get(path, params={"q": query, "status": "failed"}).json()
+            assert filtered["total"] == 1
+            assert filtered["items"][0]["id"] == oldest_id
+        assert client.get(path, params={"q": "%"}).json()["total"] == 1
+        selected_page = client.get(path, params={"q": "release", "offset": 50, "limit": 10}).json()
+        assert selected_page["total"] == 51
+        assert [item["id"] for item in selected_page["items"]] == [oldest_id]
+        assert client.get(path, params={"q": "legacy", "status": "active"}).json() == {"items": [], "total": 0}
+        assert client.get(path, params={"status": "active", "limit": 1}).json()["total"] == 50
+        assert client.get(path, params={"offset": 60}).json() == {"items": [], "total": 51}
+        assert client.get(path, params={"offset": -1}).status_code == 422
+
+
+def test_history_search_preserves_unicode_and_literal_nulls_in_stored_options(tmp_path):
+    url = f"sqlite+aiosqlite:///{(tmp_path / 'history.db').as_posix()}"
+    with TestClient(create_app(database_url=url)) as client:
+        store = client.app.state.jobs.db
+
+        async def seed():
+            old = await store.create("history", RunOptions(version="Release CAFÉ /%_\x00After"), 1, "0" * 64)
+            await store.create("history", RunOptions(version="Unrelated"), 1, "0" * 64)
+            return old.id
+
+        old_id = client.portal.call(seed)
+
+    with TestClient(create_app(database_url=url)) as client:
+        queries = ("café", "/%_", "\x00", "after", "_\x00a", "\x00missing")
+        matches = {}
+        for query in queries:
+            response = client.get("/api/runs/history", params={"q": query})
+            assert response.status_code == 200, response.text
+            page = response.json()
+            matches[query] = (page["total"], [item["id"] for item in page["items"]])
+
+    assert matches == {
+        "café": (1, [old_id]),
+        "/%_": (1, [old_id]),
+        "\x00": (1, [old_id]),
+        "after": (1, [old_id]),
+        "_\x00a": (1, [old_id]),
+        "\x00missing": (0, []),
+    }

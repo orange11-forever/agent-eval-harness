@@ -62,7 +62,8 @@ def summarize(
     tools = [tool_scores.get(case_id, False) for case_id in tool_ids]
     count = len(results)
     passed = sum(result.status == "passed" for result in results)
-    latencies = sorted(result.duration_ms for result in results)
+    latencies = sorted(result.duration_ms for result in results if result.attempts > 0)
+    latency_count = len(latencies)
     inputs = sum(result.input_tokens for result in results)
     outputs = sum(result.output_tokens for result in results)
 
@@ -72,8 +73,8 @@ def summarize(
     return RunMetrics(
         total_cases=count, passed_cases=passed, pass_rate=passed / count,
         gate_passed=passed / count >= min_pass_rate,
-        mean_latency_ms=sum(latencies) / count,
-        p95_latency_ms=latencies[math.ceil(0.95 * count) - 1],
+        mean_latency_ms=sum(latencies) / latency_count if latency_count else None,
+        p95_latency_ms=latencies[math.ceil(0.95 * latency_count) - 1] if latency_count else None,
         input_tokens=inputs, output_tokens=outputs,
         estimated_cost_usd=(inputs * prices[0] + outputs * prices[1]) / 1_000_000 if prices else None,
         tool_accuracy=rate(tools), trajectory_pass_rate=rate(dimensions["trajectory"]),

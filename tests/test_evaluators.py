@@ -368,12 +368,15 @@ def test_llm_judge_uses_configured_rubric_and_public_evidence(judge_config):
     )
     steps = [
         TrajectoryStep(index=0, kind="decision", content="hidden-workpad-marker"),
-        TrajectoryStep(index=1, kind="prompt", actor="user", content="It is INC-100."),
+        TrajectoryStep(index=1, kind="prompt", actor="user", content="It is INC-100.", turn=1),
         tool_step(
             "get_ticket",
             {"ticket_id": "INC-100", "Authorization": "fixture-tool-key"},
             result={"status": "open", "reasoning_content": "hidden-result-marker"},
+            turn=1,
         ),
+        TrajectoryStep(index=3, kind="response", actor="specialist", content='{"answer":"text"}', turn=1),
+        TrajectoryStep(index=4, kind="response", actor="agent", content='{"answer":"data"}', content_format="json", turn=1),
     ]
     scores = evaluate(
         judge,
@@ -400,6 +403,12 @@ def test_llm_judge_uses_configured_rubric_and_public_evidence(judge_config):
         and "INC-100 is open." in context
     )
     assert "get_ticket" in context and "It is INC-100." in context
+    evidence = json.loads(context)["trajectory"]
+    assert [(event["actor"], event["turn"]) for event in evidence] == [
+        ("user", 1), ("agent", 1), ("specialist", 1), ("agent", 1),
+    ]
+    assert (evidence[2]["content_format"], evidence[2]["content"]) == ("text", '{"answer":"text"}')
+    assert (evidence[3]["content_format"], evidence[3]["content"]) == ("json", {"answer": "data"})
     for private in (
         "fixture-tool-key",
         "fixture-credential-12345",

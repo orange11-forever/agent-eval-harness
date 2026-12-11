@@ -187,7 +187,8 @@ class HttpAgentSession:
         self._headers = resolved_headers
         self._sensitive_literals = resolved_literals
         self._transport = transport
-        self.session_id = str(uuid4())
+        # Retries replay the same remote conversation with the same turn keys.
+        self.session_id = current_evaluation_id() or str(uuid4())
         self.turn = 0
 
     async def respond(self, message: str) -> JsonValue:
